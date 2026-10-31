@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Ignore zombie Codex processes in the development updater so exited sessions awaiting cleanup do not block installation. Live standalone CLI sessions still block updates.
 - Include the note summary in every turn-end menu, including notes already sent during tool activity, so reply choices never appear without their note. Repeated hooks in the same turn still show the menu only once.
 - Prevent recursive development-update backups when the checkout itself is the local marketplace. Rollback now restores and verifies the installed cache's files and version, preserves disabled plugins, and keeps recovery files under `CODEX_HOME/plugin-update-backups`.
 - Accept a valid confirmation against the conversation supplied to the reviewer. New messages or tool activity during the model call no longer withdraw an approved candidate or trigger extra confirmations. A failed transcript read after confirmation starts still prevents publication. A note can occasionally arrive after its cause has been resolved; published notes are not automatically reassessed by later reviews.

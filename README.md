@@ -432,8 +432,9 @@ Add `--no-fetch` to use the checkout as-is without checking or merging upstream.
 The script uses the current `CODEX_HOME`, normally `~/.codex`; setting another
 directory selects another Codex installation profile. It refuses to replace hook
 files while a standalone Codex CLI process owned by your user is running. It
-ignores persistent `codex app-server` services and `codex-code-mode-host`, which can
-remain after the app closes. It cannot detect whether an app chat window is open.
+ignores zombie processes (`Z` in `ps`), persistent `codex app-server` services, and
+`codex-code-mode-host`, which can remain after the app closes. It cannot detect
+whether an app chat window is open.
 
 The ordinary test suite stubs reviewer calls. Native Codex tests are opt-in:
 `YSK_TEST_NATIVE_CODEX=1` enables discovery, development installation, and rollback
