@@ -59,6 +59,12 @@ def _location(path: Path) -> dict[str, Any]:
     return location
 
 
+def _format_line_prefix(location: dict[str, Any]) -> None:
+    prefix = location["line_prefix"]
+    if isinstance(prefix, bytes):
+        location["line_prefix"] = repr(prefix)
+
+
 @contextmanager
 def _stream(path: Path, location: dict[str, Any]) -> Generator[BinaryIO]:
     try:
@@ -80,9 +86,11 @@ def _stream(path: Path, location: dict[str, Any]) -> Generator[BinaryIO]:
                         remaining -= len(chunk)
                     location["line_number"] = line
                     error.args = (re.sub(r"(?<=line )\d+$", str(line), str(error)),)
+                _format_line_prefix(location)
                 error.diagnostics = location
                 raise
     except OSError as error:
+        _format_line_prefix(location)
         raise TranscriptError(
             f"Cannot read transcript: {error.strerror or type(error).__name__}",
             diagnostics=location,
@@ -219,50 +227,60 @@ def _records(
     digest: Any = None,
 ) -> Iterator[tuple[dict | None, str | None]]:
     line_number = 0
+    position = stream.tell()
     while True:
-        start = stream.tell()
+        start = position
         raw = stream.readline(_MAX_LINE_BYTES + 1)
         if not raw:
-            return
-        record_digest = digest.copy() if digest is not None else None
-        if record_digest is not None:
-            record_digest.update(raw)
+            break
+        position += len(raw)
         line_number += 1
         if location is not None:
-            location.update(line_number=line_number, line_prefix=repr(raw[:200]), byte_offset=start)
+            # Keep the observed prefix, but only format it when reporting an error.
+            location["line_number"] = line_number
+            location["line_prefix"] = raw[:200]
+            location["byte_offset"] = start
         if len(raw) > _MAX_LINE_BYTES:
+            # Only an oversized record needs a speculative hash: its first bytes
+            # are consumed before we know whether the record has a newline.
+            record_digest = digest.copy() if digest is not None else None
+            if record_digest is not None:
+                record_digest.update(raw)
             while raw and not raw.endswith(b"\n"):
                 raw = stream.readline(_MAX_LINE_BYTES + 1)
+                position += len(raw)
                 if record_digest is not None:
                     record_digest.update(raw)
             if complete_only and not raw.endswith(b"\n"):
                 stream.seek(start)
                 yield None, _INCOMPLETE
-                return
-            if checkpoint is not None and record_digest is not None:
-                digest = record_digest
-                checkpoint["sha256"] = digest.hexdigest()
+                break
+            digest = record_digest
             yield None, "[Oversized transcript record omitted]"
             continue
         if complete_only and not raw.endswith(b"\n"):
             stream.seek(start)
             yield None, _INCOMPLETE
-            return
-        if checkpoint is not None and record_digest is not None:
-            digest = record_digest
-            checkpoint["sha256"] = digest.hexdigest()
-        if not raw.strip():
+            break
+        if digest is not None:
+            digest.update(raw)
+        if raw.isspace():
             continue
         try:
-            row = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            # A compact object prefix excludes a BOM and UTF-16/32. Decode
+            # it with the same surrogate policy as json.loads(bytes).
+            text = raw.decode("utf-8", "surrogatepass") if raw.startswith(b'{"') else raw
+            row = json.loads(text)
+        except (ValueError, RecursionError) as exc:
             if not raw.endswith(b"\n"):
                 yield None, _INCOMPLETE
-                return
+                break
             raise TranscriptError(f"Invalid JSONL at transcript line {line_number}") from exc
         if not isinstance(row, dict):
             raise TranscriptError(f"Expected a Codex rollout object at line {line_number}")
         yield row, None
+    if checkpoint is not None and digest is not None:
+        checkpoint["sha256"] = digest.hexdigest()
 
 
 def _text_content(value: object) -> str:
@@ -281,6 +299,15 @@ def _text_content(value: object) -> str:
     return "\n".join(text)
 
 
+def _visible_frame(label: str, text: str) -> str:
+    block = frame(label, text)
+    try:
+        block.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise TranscriptError("Transcript visible content contains invalid Unicode") from error
+    return block
+
+
 def _visible_item(payload: dict) -> tuple[str, bool] | None:
     kind = payload.get("type")
     if kind == "message":
@@ -297,7 +324,7 @@ def _visible_item(payload: dict) -> tuple[str, bool] | None:
             payload.get("phase") == "final_answer" or payload.get("channel") == "final"
         ):
             label = _FINAL_ASSISTANT
-        return (frame(label, text), role == "user") if text else None
+        return (_visible_frame(label, text), role == "user") if text else None
     if kind in {"function_call", "custom_tool_call"}:
         field = "arguments" if kind == "function_call" else "input"
         name = payload.get("name")
@@ -305,14 +332,28 @@ def _visible_item(payload: dict) -> tuple[str, bool] | None:
             raise TranscriptError("Transcript tool call is missing its name or input")
         text = _text_content(payload[field])
         call_id = payload.get("call_id", "unknown")
-        return frame(f"tool call: {name}; id={call_id}", text), False
+        return _visible_frame(f"tool call: {name}; id={call_id}", text), False
     if kind in {"function_call_output", "custom_tool_call_output"}:
         if "output" not in payload:
             raise TranscriptError("Transcript tool result is missing its output field")
         text = _text_content(payload["output"])
         call_id = payload.get("call_id", "unknown")
-        return (frame(f"tool result: id={call_id}", text), False) if text else None
+        return (_visible_frame(f"tool result: id={call_id}", text), False) if text else None
     return None
+
+
+def _record_payload(row: dict) -> tuple[str, dict | None]:
+    kind = row.get("type")
+    if not isinstance(kind, str):
+        raise TranscriptError("Unsupported transcript format; expected a Codex JSONL rollout")
+    if kind not in _ROLLOUT_TYPES:
+        return kind, None
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        raise TranscriptError("Transcript record is missing its payload object")
+    if kind == "response_item" and not isinstance(payload.get("type"), str):
+        raise TranscriptError("Transcript response_item is missing its payload type")
+    return kind, payload
 
 
 def _read(
@@ -385,24 +426,13 @@ def _read(
                     incomplete_tail = marker == _INCOMPLETE
                     block = marker or ""
                 else:
-                    kind = row.get("type")
-                    if not isinstance(kind, str):
-                        raise TranscriptError(
-                            "Unsupported transcript format; expected a Codex JSONL rollout"
-                        )
-                    if kind not in _ROLLOUT_TYPES:
+                    kind, payload = _record_payload(row)
+                    if payload is None:
                         unknown[kind] = unknown.get(kind, 0) + 1
                         continue
-                    if not isinstance(row.get("payload"), dict):
-                        raise TranscriptError("Transcript record is missing its payload object")
                     recognized = True
                     if kind != "response_item":
                         continue
-                    payload = row.get("payload")
-                    if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
-                        raise TranscriptError(
-                            "Transcript response_item is missing its payload type"
-                        )
                     visible = _visible_item(payload)
                     if visible is None:
                         continue
@@ -435,36 +465,35 @@ def _read(
                     raise TranscriptChanged("Transcript file was replaced; review restarted")
                 if after.st_size > cursor and not incomplete_tail:
                     raise TranscriptError("Transcript advanced during snapshot validation")
-                if (before.st_mtime_ns, before.st_ctime_ns) != (
+                # Same-size rewrites can share timestamps; validate the bytes unconditionally.
+                stream.seek(0)
+                digest = hashlib.sha256()
+                remaining = cursor
+                while remaining:
+                    chunk = stream.read(min(remaining, _MAX_LINE_BYTES))
+                    if not chunk:
+                        raise TranscriptChanged("Transcript was truncated; review restarted")
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if digest.hexdigest() != checkpoint["sha256"]:
+                    raise TranscriptChanged("Transcript prefix changed; review restarted")
+                current = path.stat()
+                if (current.st_dev, current.st_ino) != identity:
+                    raise TranscriptChanged("Transcript file was replaced; review restarted")
+                if (current.st_mtime_ns, current.st_ctime_ns, current.st_size) != (
                     after.st_mtime_ns,
                     after.st_ctime_ns,
+                    after.st_size,
                 ):
-                    stream.seek(0)
-                    digest = hashlib.sha256()
-                    remaining = cursor
-                    while remaining:
-                        chunk = stream.read(min(remaining, _MAX_LINE_BYTES))
-                        if not chunk:
-                            raise TranscriptChanged("Transcript was truncated; review restarted")
-                        digest.update(chunk)
-                        remaining -= len(chunk)
-                    if digest.hexdigest() != checkpoint["sha256"]:
-                        raise TranscriptChanged("Transcript prefix changed; review restarted")
-                    current = path.stat()
-                    if (current.st_dev, current.st_ino) != identity:
-                        raise TranscriptChanged("Transcript file was replaced; review restarted")
-                    if (current.st_mtime_ns, current.st_ctime_ns, current.st_size) != (
-                        after.st_mtime_ns,
-                        after.st_ctime_ns,
-                        after.st_size,
-                    ):
-                        raise TranscriptError("Transcript changed during snapshot validation")
+                    raise TranscriptError("Transcript changed during snapshot validation")
         if not recognized:
             raise TranscriptError("Empty or unsupported transcript; expected a Codex JSONL rollout")
     except TranscriptError as exc:
+        _format_line_prefix(location)
         exc.diagnostics = location
         raise
     except OSError as exc:
+        _format_line_prefix(location)
         raise TranscriptError(
             f"Cannot read transcript: {exc.strerror or type(exc).__name__}", diagnostics=location
         ) from exc
@@ -525,19 +554,30 @@ def read_since_snapshot(
 
 def last_assistant_message(path: Path) -> str:
     latest = ""
+    recognized = False
     location = _location(path)
     try:
         with _stream(path, location) as stream:
             for row, _ in _records(stream, complete_only=True, location=location):
-                if row is None or row.get("type") != "response_item":
+                if row is None:
                     continue
-                payload = row.get("payload")
-                if not isinstance(payload, dict):
+                kind, payload = _record_payload(row)
+                if payload is None:
                     continue
-                if payload.get("type") == "message" and payload.get("role") == "assistant":
-                    visible = _visible_item(payload)
-                    if visible:
-                        latest = next(source_blocks(visible[0]))[1]
+                recognized = True
+                if kind != "response_item":
+                    continue
+                visible = _visible_item(payload)
+                if (
+                    visible
+                    and payload.get("type") == "message"
+                    and payload.get("role") == "assistant"
+                ):
+                    latest = next(source_blocks(visible[0]))[1]
+            if not recognized:
+                raise TranscriptError(
+                    "Empty or unsupported transcript; expected a Codex JSONL rollout"
+                )
     except OSError as exc:
         raise TranscriptError(f"Cannot read transcript: {exc.strerror}") from exc
     return latest

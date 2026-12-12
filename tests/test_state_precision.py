@@ -54,6 +54,7 @@ def test_stop_retains_midturn_note_summary_after_restart(tmp_path):
     notifications, active = state.deliver("session", ready=True, turn_id="finished")
     assert notifications == []
     assert active == {**state.note(identifier), "expanded": False}
+    assert state.deliver("session", ready=True, turn_id="finished") == ([], None)
     state.close()
 
 

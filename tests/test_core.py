@@ -3,6 +3,7 @@ import json
 import os
 import threading
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from review_responses import clear_response
@@ -597,6 +598,45 @@ def test_dismiss_reply_is_local_and_persistent(state, finding, monkeypatch, caps
 
 
 @pytest.mark.parametrize(
+    "prompt,status,continues,reads_transcript",
+    [
+        ("YSK KNOWN!", "known", False, False),
+        ("ysk 4: Explain the tradeoff", "new", True, False),
+        ("ysk 1", "new", False, True),
+    ],
+)
+def test_note_reply_reads_transcript_only_when_needed(
+    state, finding, monkeypatch, capsys, prompt, status, continues, reads_transcript
+):
+    identifier = state.save("s", finding, 100, notify=True)
+    state.deliver("s", ready=True, turn_id="finished-turn")
+    if continues:
+        assert state.reply("s", "more", turn_id="details-turn") is not None
+    broken_path = state.directory / "broken.jsonl"
+    broken_path.write_text("{not json}\n")
+    output = run_hook(
+        state,
+        monkeypatch,
+        capsys,
+        {
+            "session_id": "s",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": prompt,
+            "turn_id": "reply-turn",
+            "transcript_path": str(broken_path),
+        },
+    )
+    assert output["continue"] is continues
+    if continues:
+        assert finding.summary in output["hookSpecificOutput"]["additionalContext"]
+    if prompt == "ysk 1":
+        assert "ysk 3" in output["systemMessage"]
+    assert state.note(identifier)["status"] == status
+    errors = state.diagnostics()["recent_transcript_errors"]
+    assert [error["phase"] for error in errors] == (["reply"] if reads_transcript else [])
+
+
+@pytest.mark.parametrize(
     "prompt",
     [
         "chat in main session",
@@ -924,6 +964,74 @@ def test_data_paths_and_permissions(state, monkeypatch, tmp_path):
     assert data_directory(str(tmp_path / "explicit")) == tmp_path / "explicit"
     assert os.stat(state.directory).st_mode & 0o777 == 0o700
     assert os.stat(state.directory / "state.sqlite3").st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("source", ["argument", "environment"])
+@pytest.mark.parametrize("command", ["status", "hook", "notify"])
+@pytest.mark.parametrize("failure", [RuntimeError, OSError])
+def test_data_directory_resolution_failure_uses_normal_error_response(
+    tmp_path, monkeypatch, capsys, source, command, failure
+):
+    directory = tmp_path / "invalid"
+
+    def unavailable(path):
+        assert path == directory
+        raise failure("synthetic data path failure")
+
+    monkeypatch.setattr(Path, "resolve", unavailable)
+    arguments = []
+    if source == "argument":
+        arguments = ["--data-dir", str(directory)]
+    else:
+        monkeypatch.setenv("YSK_DATA_DIR", str(directory))
+    monkeypatch.delenv("YSK_REVIEWER_ACTIVE", raising=False)
+    event = {"session_id": "synthetic", "hook_event_name": "PostToolUse"}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(event)))
+
+    assert main([*arguments, command]) == (1 if command == "status" else 0)
+    output = capsys.readouterr()
+    if command == "status":
+        assert not output.out
+        assert output.err.startswith("you-should-know: ")
+    else:
+        assert not output.err
+        assert json.loads(output.out)["systemMessage"].startswith("You should know: ")
+    assert "synthetic data path failure" in output.out + output.err
+    assert "Traceback" not in output.err
+    assert not list(tmp_path.iterdir())
+
+
+def test_data_directory_symlink_loop_is_reported_without_traceback(tmp_path, capsys):
+    directory = tmp_path / "loop"
+    directory.symlink_to(directory, target_is_directory=True)
+    assert main(["--data-dir", str(directory), "status"]) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert output.err.startswith("you-should-know: ")
+    assert str(directory) in output.err
+    assert "Traceback" not in output.err
+    assert list(tmp_path.iterdir()) == [directory]
+
+
+def test_shortcuts_does_not_resolve_unused_data_directory(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / "loop"
+    directory.symlink_to(directory, target_is_directory=True)
+    monkeypatch.setenv("YSK_DATA_DIR", str(directory))
+
+    def unexpected_resolution(path):
+        pytest.fail("Shortcut commands must not resolve the unused data directory")
+
+    monkeypatch.setattr(Path, "resolve", unexpected_resolution)
+    config = tmp_path / "config.toml"
+    original = b'model = "unchanged"\n'
+    config.write_bytes(original)
+
+    assert main(["shortcuts", "remove", "--config", str(config)]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["status"] == "unchanged"
+    assert not output.err
+    assert config.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config.toml", "loop"]
 
 
 @pytest.mark.parametrize(

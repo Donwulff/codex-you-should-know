@@ -3,11 +3,14 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
-from .backend import MAX_PROMPT_BYTES
 from .transcript import _FINAL_ASSISTANT, _TRUNCATED, _clip, frame, source_blocks
 
 
 class AssessmentError(ValueError):
+    pass
+
+
+class MissingEvidenceQuote(AssessmentError):
     pass
 
 
@@ -29,6 +32,7 @@ NO_FINDING_CATEGORIES = (
 )
 
 MAX_REJECTED_RESPONSE_CHARS = 16_384
+MAX_PROMPT_BYTES = 262_144
 
 
 def rejected_response_diagnostics(response: object) -> dict:
@@ -44,22 +48,31 @@ def rejected_response_diagnostics(response: object) -> dict:
 def _text(value: object, field: str, maximum: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > maximum:
         raise AssessmentError(f"Reviewer returned invalid {field}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise AssessmentError(f"Reviewer returned invalid Unicode in {field}") from error
     whitespace = "\n\t\r" if field == "evidence" else "\n\t"
     if any(ord(char) < 32 and char not in whitespace for char in value):
         raise AssessmentError(f"Reviewer returned control characters in {field}")
     return value
 
 
-def _quotes(value: object, transcript: str) -> list[str]:
+def _quotes(value: object, transcript: str) -> tuple[list[str], list[tuple[str, str]]]:
     if not isinstance(value, list) or not 1 <= len(value) <= 3:
         raise AssessmentError("A finding must cite one to three transcript quotes")
     quotes = [_text(quote, "evidence", 500) for quote in value]
+    blocks: list[tuple[str, str]] = []
     for quote in quotes:
         if quote not in transcript:
-            raise AssessmentError("Reviewer evidence does not occur in the supplied conversation")
-        if not any(quote in body for _, body in _evidence_blocks(transcript)):
+            raise MissingEvidenceQuote(
+                "Reviewer evidence does not occur in the supplied conversation"
+            )
+        if not blocks:
+            blocks = _evidence_blocks(transcript)
+        if not any(quote in body for _, body in blocks):
             raise AssessmentError("Each evidence quote must come from a single conversation block")
-    return quotes
+    return quotes, blocks
 
 
 def _evidence_blocks(transcript: str) -> list[tuple[str, str]]:
@@ -71,8 +84,7 @@ def _evidence_blocks(transcript: str) -> list[tuple[str, str]]:
 
 
 def _evidence(value: object, transcript: str, *, assistant_claim: bool = False) -> list[str]:
-    quotes = _quotes(value, transcript)
-    blocks = _evidence_blocks(transcript)
+    quotes, blocks = _quotes(value, transcript)
     if not any(
         quote in text
         for label, text in blocks
@@ -94,27 +106,39 @@ def _escaped(text: str, maximum: int = 500) -> str:
     return json.dumps(text[:maximum], ensure_ascii=True)[1:-1][:maximum]
 
 
-def _nearest(quote: str, blocks: list[tuple[str, str]]) -> dict | None:
-    if not quote:
-        return None
-    best: tuple[float, str, str] | None = None
+def _nearest_matches(quotes: list[str], blocks: list[tuple[str, str]]) -> dict[int, dict]:
+    # Index each block once even when several rejected quotes need an anchor.
+    # Keep just one full block index live, and preserve the first match on ties.
+    pending = {index: quote for index, quote in enumerate(quotes) if quote}
+    best: dict[int, tuple[float, str, str, SequenceMatcher]] = {}
+    anchor_matcher = SequenceMatcher()
     for label, body in blocks:
+        if not pending:
+            break
         if not body:
             continue
-        anchor = SequenceMatcher(None, quote, body).find_longest_match()
-        start = max(0, anchor.b - anchor.a)
-        text = body[start : start + len(quote)]
-        ratio = SequenceMatcher(None, quote, text, autojunk=False).ratio()
-        if best is None or ratio > best[0]:
-            best = ratio, label, text
-        if ratio == 1:
-            break
-    if best is None:
-        return None
-    ratio, label, text = best
+        anchor_matcher.set_seq2(body)
+        for index, quote in list(pending.items()):
+            anchor_matcher.set_seq1(quote)
+            anchor = anchor_matcher.find_longest_match()
+            start = max(0, anchor.b - anchor.a)
+            text = body[start : start + len(quote)]
+            match = SequenceMatcher(None, quote, text, autojunk=False)
+            ratio = match.ratio()
+            if index not in best or ratio > best[index][0]:
+                best[index] = ratio, label, text, match
+            if ratio == 1:
+                del pending[index]
+    return {
+        index: _describe_match(ratio, label, text, match)
+        for index, (ratio, label, text, match) in best.items()
+    }
+
+
+def _describe_match(ratio: float, label: str, text: str, match: SequenceMatcher) -> dict:
     differences = [
         {"operation": tag, "quote_span": [i1, i2], "match_span": [j1, j2]}
-        for tag, i1, i2, j1, j2 in SequenceMatcher(None, quote, text, autojunk=False).get_opcodes()
+        for tag, i1, i2, j1, j2 in match.get_opcodes()
         if tag != "equal"
     ]
     return {
@@ -137,9 +161,13 @@ def evidence_diagnostics(response: object, transcript: str, reason: str) -> dict
         return None
     evidence = value["evidence"]
     quotes = evidence if isinstance(evidence, list) else [evidence]
+    shown_quotes = quotes[:8]
     blocks = _evidence_blocks(transcript)
+    nearest = _nearest_matches(
+        [quote[:500] if isinstance(quote, str) else "" for quote in shown_quotes], blocks
+    )
     diagnostics = []
-    for quote in quotes[:8]:
+    for index, quote in enumerate(shown_quotes):
         text = quote if isinstance(quote, str) else json.dumps(quote, ensure_ascii=True)
         diagnostics.append(
             {
@@ -154,7 +182,7 @@ def evidence_diagnostics(response: object, transcript: str, reason: str) -> dict
                         if isinstance(quote, str) and quote and quote in body
                     )
                 )[:8],
-                "nearest": _nearest(text[:500], blocks) if isinstance(quote, str) else None,
+                "nearest": nearest.get(index),
             }
         )
     return {
@@ -388,6 +416,7 @@ def prepare_prompt(
     known_topics: Iterable[str] = (),
     *,
     review_instructions: str = "",
+    retry_evidence: bool = False,
 ) -> tuple[str, str]:
     if not isinstance(review_instructions, str) or len(review_instructions) > 8000:
         raise ValueError("review_instructions must be a string of at most 8000 characters")
@@ -446,6 +475,13 @@ assistant_claim: required boolean, true when the concern alleges the assistant's
 claim is false or contradicted. This requires evidence quotes from both sides.
 """
     )
+    if retry_evidence:
+        instructions += (
+            "\nThe previous review cited text absent from the supplied conversation. "
+            "Review this excerpt again and copy short, verbatim quotes that support the finding. "
+            "Prefer fragments without escaped characters when they still establish the concern. "
+            "If the excerpt does not support a finding, return no_finding.\n"
+        )
     notes = []
     for note in previous:
         if isinstance(note, Finding):

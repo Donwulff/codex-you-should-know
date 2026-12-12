@@ -246,6 +246,36 @@ def installation(source, tmp_path, monkeypatch):
     return source, fake
 
 
+@pytest.mark.parametrize("profile", [None, "", "custom profile"])
+@pytest.mark.parametrize("project", ["first", "nested/second"])
+def test_installed_package_respects_codex_home(tmp_path, monkeypatch, profile, project):
+    home = tmp_path / "home"
+    default = home / ".codex"
+    explicit = tmp_path / "custom profile"
+    cwd = tmp_path / project
+    cwd.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.chdir(cwd)
+    if profile is None:
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+    else:
+        monkeypatch.setenv("CODEX_HOME", str(explicit) if profile else "")
+
+    version = "1.0.0"
+    inventory = {"name": updater.NAME, "version": version}
+    package = Path("plugins/cache") / updater.NAME / updater.NAME / version
+    manifest = Path(".codex-plugin/plugin.json")
+    # Every location is a disposable stand-in; no real profile or CLI is used.
+    for directory in (default, explicit, cwd):
+        path = directory / package / manifest
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(inventory))
+
+    expected = explicit if profile else default
+    assert updater.installed_files(inventory) == expected / package
+    assert (cwd / package / manifest).is_file()
+
+
 def test_published_install_switches_to_local_and_repeated_install_is_unchanged(installation):
     root, fake = installation
     bundle = updater.build(root)
@@ -353,10 +383,27 @@ def test_rollback_restores_cached_content_version_and_enablement(installation, e
     assert updater.file_hashes(updater.installed_files(original)) == expected
 
 
+@pytest.mark.parametrize("failure", ["missing", "mismatched"])
+def test_unverifiable_installed_package_stops_before_removing_plugin(installation, failure):
+    root, fake = installation
+    installed = updater.installed_files(fake.plugins[0])
+    manifest = installed / ".codex-plugin/plugin.json"
+    if failure == "missing":
+        manifest.unlink()
+    else:
+        data = json.loads(manifest.read_text())
+        data["version"] = "9.0.0"
+        manifest.write_text(json.dumps(data))
+    with pytest.raises(updater.UpdateError, match="installed YSK package|does not match"):
+        updater.install(root, updater.build(root))
+    assert fake.plugins[0]["enabled"] is True
+    assert not [c for c in fake.calls if "add" in c or "remove" in c]
+
+
 def test_missing_installed_cache_stops_before_removing_plugin(installation):
     root, fake = installation
     shutil.rmtree(fake.cache)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(updater.UpdateError, match="Cannot back up"):
         updater.install(root, updater.build(root))
     assert not [c for c in fake.calls if "add" in c or "remove" in c]
 
@@ -465,10 +512,11 @@ def test_codex_process_guard_prevents_installation(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("state", ["Z", "Zs", "Z+"])
 def test_zombie_codex_processes_do_not_block_installation(monkeypatch, tmp_path, state):
-    processes = f"76843 {state} codex [codex] <defunct>\n"
-    monkeypatch.setattr(
-        updater, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, processes)
-    )
+    def process_list(args, *rest, **kwargs):
+        status = f"{state} " if "stat=" in args[-1] else ""
+        return subprocess.CompletedProcess(args, 0, f"76843 {status}codex [codex] <defunct>\n")
+
+    monkeypatch.setattr(updater, "run", process_list)
     monkeypatch.setattr(
         Path, "read_bytes", lambda path: pytest.fail("Read arguments of an exited process")
     )
@@ -663,3 +711,30 @@ def test_native_rollback_from_checkout_restores_installed_files_and_setting(
     assert settings["plugins"][updater.PLUGIN]["enabled"] is enabled
     assert settings["model"] == "gpt-6.1-sol"
     assert "# Keep this comment." in config.read_text()
+
+
+@pytest.mark.parametrize("existing_stash", [False, True])
+def test_dirty_submodule_does_not_restore_an_older_stash(repos, existing_stash):
+    local, remote = repos
+    nested = local / "nested"
+    nested.mkdir()
+    git(nested, "init", "-b", "main")
+    configure(nested)
+    commit(nested, "nested.txt", "original nested content\n")
+    git(local, "add", "nested")
+    git(local, "commit", "-m", "Track nested repository")
+    if existing_stash:
+        (local / "preferences.txt").write_text("earlier saved work\n")
+        git(local, "stash", "push", "-m", "existing stash")
+    old_stash = git(local, "stash", "list", "--format=%H")
+    before = git(local, "rev-parse", "HEAD")
+    (nested / "nested.txt").write_text("unsaved nested work\n")
+    commit(remote, "new upstream.txt", "new upstream feature\n")
+
+    with pytest.raises(updater.UpdateError, match="did not save.*new stash"):
+        updater.update_source(local)
+
+    assert git(local, "rev-parse", "HEAD") == before
+    assert git(local, "stash", "list", "--format=%H") == old_stash
+    assert (local / "preferences.txt").read_text() == "original preferences\n"
+    assert (nested / "nested.txt").read_text() == "unsaved nested work\n"

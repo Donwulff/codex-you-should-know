@@ -1,6 +1,10 @@
 """Synthetic Codex rollout fixtures; no captured user conversations."""
 
+import errno
+import hashlib
+import io
 import json
+import sys
 import tracemalloc
 from pathlib import Path
 
@@ -75,21 +79,53 @@ def test_excludes_private_and_nontext_items(tmp_path: Path) -> None:
     assert read_transcript(path) == "[user; chars=26]\nVisible synthetic question"
 
 
-def test_valid_empty_history_is_distinct_from_missing_input(tmp_path: Path) -> None:
-    assert read_transcript(rollout(tmp_path)) == ""
+@pytest.mark.parametrize("reader", [read_transcript, last_assistant_message])
+def test_valid_empty_history_is_distinct_from_missing_input(tmp_path: Path, reader) -> None:
+    assert reader(rollout(tmp_path)) == ""
     with pytest.raises(TranscriptError, match="Cannot read transcript"):
-        read_transcript(tmp_path / "missing.jsonl")
+        reader(tmp_path / "missing.jsonl")
 
 
 @pytest.mark.parametrize(
     "data",
-    ["", "{}\n", "[]\n", '{"messages": []}\n', '{"type": "session_meta"}\n', '{"type": []}\n'],
+    [
+        "",
+        "{}\n",
+        "[]\n",
+        '{"messages": []}\n',
+        '{"type": "session_meta"}\n',
+        '{"type": []}\n',
+        '{"type": "future_record", "payload": {}}\n',
+        '{"type": "response_item", "payload": null}\n',
+        '{"type": "response_item", "payload": {}}\n',
+    ],
 )
-def test_rejects_unsupported_or_empty_files(tmp_path: Path, data: str) -> None:
+@pytest.mark.parametrize("reader", [read_transcript, last_assistant_message])
+def test_rejects_unsupported_or_empty_files(tmp_path: Path, data: str, reader) -> None:
     path = tmp_path / "unsupported.jsonl"
     path.write_text(data, encoding="utf-8")
     with pytest.raises(TranscriptError):
-        read_transcript(path)
+        reader(path)
+
+
+@pytest.mark.parametrize("reader", [read_transcript, last_assistant_message])
+def test_malformed_record_after_valid_history_reports_its_location(tmp_path: Path, reader):
+    path = rollout(tmp_path, message("assistant", "Done."))
+    malformed = '{"type": "response_item", "payload": null}\n'
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(malformed)
+    with pytest.raises(TranscriptError, match="payload object") as caught:
+        reader(path)
+    assert caught.value.diagnostics["path"] == str(path)
+    assert caught.value.diagnostics["line_number"] == 3
+    assert caught.value.diagnostics["line_prefix"] == repr(malformed.encode())
+
+
+def test_latest_assistant_reader_tolerates_unknown_records_in_valid_history(tmp_path: Path):
+    path = rollout(tmp_path, message("assistant", "Done."))
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('{"type": "future_record", "payload": {}}\n')
+    assert last_assistant_message(path) == "Done."
 
 
 @pytest.mark.parametrize(
@@ -102,9 +138,10 @@ def test_rejects_unsupported_or_empty_files(tmp_path: Path, data: str) -> None:
         {"type": "function_call_output"},
     ],
 )
-def test_rejects_malformed_visible_records(tmp_path: Path, payload: dict) -> None:
+@pytest.mark.parametrize("reader", [read_transcript, last_assistant_message])
+def test_rejects_malformed_visible_records(tmp_path: Path, payload: dict, reader) -> None:
     with pytest.raises(TranscriptError):
-        read_transcript(rollout(tmp_path, payload))
+        reader(rollout(tmp_path, payload))
 
 
 def test_retains_initial_intent_and_latest_work_when_bounded(tmp_path: Path) -> None:
@@ -499,6 +536,40 @@ def test_parse_errors_capture_file_and_failing_bytes(tmp_path: Path, bad_line: b
     assert diagnostic["line_prefix"] == repr(bad_line[:200])
 
 
+@pytest.mark.parametrize("reader", [read_snapshot, last_assistant_message])
+def test_io_error_keeps_last_observed_prefix_serializable(tmp_path, monkeypatch, reader):
+    path = rollout(tmp_path, message("assistant", "é" * 200))
+    original = path.read_bytes().splitlines(keepends=True)[-1]
+
+    class InterruptedRead(io.BufferedReader):
+        records = 0
+
+        def readline(self, size=-1):
+            if self.records == 2:
+                raise OSError(errno.EIO, "test read failure")
+            self.records += 1
+            return super().readline(size)
+
+    monkeypatch.setattr(Path, "open", lambda file, *_: InterruptedRead(io.FileIO(file)))
+    with pytest.raises(TranscriptError, match="test read failure") as caught:
+        reader(path)
+    details = json.loads(json.dumps(caught.value.diagnostics))
+    assert details["line_number"] == 2
+    assert details["line_prefix"] == repr(original[:200])
+
+
+def test_snapshot_hash_includes_whitespace_only_records(tmp_path):
+    path = rollout(tmp_path, message("user", "Inventory check"))
+    with path.open("ab") as stream:
+        stream.write(b" \t\r\v\f\n")
+    checkpoint = {}
+    text, cursor = read_snapshot(path, checkpoint=checkpoint)
+    raw = path.read_bytes()
+    assert list(source_blocks(text)) == [("user", "Inventory check")]
+    assert cursor == len(raw)
+    assert checkpoint["sha256"] == hashlib.sha256(raw).hexdigest()
+
+
 def test_invalid_visible_payload_has_line_diagnostics(tmp_path: Path) -> None:
     path = rollout(tmp_path, {"type": "message", "role": "user"})
     with pytest.raises(TranscriptError) as caught:
@@ -597,3 +668,77 @@ def test_disclosures_outside_recent_activity_survive_tool_heavy_followup(tmp_pat
     assert all(text.count(disclosure) == 1 for disclosure in disclosures)
     assert text.index(disclosures[0]) < text.index(disclosures[1]) < text.index("Continue checking")
     assert "The check is still running" in text
+
+
+@pytest.mark.parametrize("reader", [read_transcript, read_snapshot, last_assistant_message])
+def test_integer_decode_limit_reports_transcript_location(tmp_path: Path, reader) -> None:
+    path = rollout(tmp_path, message("assistant", "Done."))
+    limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        # Exercise the interpreter's real conversion limit, not a mocked JSON decoder.
+        record = '{"type":"token_usage_record","payload":{"tokens":' + "9" * 641 + "}}\n"
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(record)
+        with pytest.raises(TranscriptError, match="Invalid JSONL at transcript line 3") as caught:
+            reader(path)
+        assert isinstance(caught.value.__cause__, ValueError)
+        assert caught.value.diagnostics["line_number"] == 3
+        assert caught.value.diagnostics["byte_offset"] == len(path.read_bytes()) - len(record)
+        assert caught.value.diagnostics["line_prefix"] == repr(record.encode()[:200])
+    finally:
+        sys.set_int_max_str_digits(limit)
+
+
+@pytest.mark.parametrize("digits", [639, 640])
+def test_metadata_integers_within_decode_limit_remain_supported(
+    tmp_path: Path, digits: int
+) -> None:
+    path = rollout(tmp_path, message("assistant", "Done."))
+    limit = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(640)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(
+                '{"type":"token_usage_record","payload":{"tokens":' + "9" * digits + "}}\n"
+            )
+        assert last_assistant_message(path) == "Done."
+        assert list(source_blocks(read_snapshot(path)[0])) == [("assistant", "Done.")]
+    finally:
+        sys.set_int_max_str_digits(limit)
+
+
+def test_snapshot_keeps_digest_and_offsets_after_oversized_record(tmp_path: Path) -> None:
+    path = rollout(tmp_path, message("assistant", "Before"))
+    payload = {"type": "response_item", "payload": message("assistant", "After")}
+    with path.open("ab") as stream:
+        stream.write(b" " * 2_100_000 + b"\n\t\r\n")
+        stream.write(json.dumps(payload).encode() + b"\n")
+    raw = path.read_bytes()
+    checkpoint: dict[str, str] = {}
+    text, offset = read_snapshot(path, checkpoint=checkpoint)
+    assert list(source_blocks(text)) == [("assistant", "Before"), ("assistant", "After")]
+    assert offset == len(raw)
+    assert checkpoint["sha256"] == hashlib.sha256(raw).hexdigest()
+
+    failure = b'{"broken":\n'
+    with path.open("ab") as stream:
+        stream.write(failure)
+    with pytest.raises(TranscriptError, match="Invalid JSONL at transcript line 6") as caught:
+        read_snapshot(path, checkpoint={})
+    assert caught.value.diagnostics["byte_offset"] == offset
+    assert caught.value.diagnostics["line_prefix"] == repr(failure)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16-be"])
+def test_snapshot_keeps_json_byte_decoding_and_digest(tmp_path: Path, encoding: str) -> None:
+    path = rollout(tmp_path)
+    payload = {"type": "response_item", "payload": message("assistant", "Terminé")}
+    with path.open("ab") as stream:
+        stream.write((json.dumps(payload, ensure_ascii=False) + "\n").encode(encoding))
+    checkpoint: dict[str, str] = {}
+    text, offset = read_snapshot(path, checkpoint=checkpoint)
+    assert text == frame("assistant", "Terminé")
+    raw = path.read_bytes()
+    assert offset == len(raw)
+    assert checkpoint["sha256"] == hashlib.sha256(raw).hexdigest()

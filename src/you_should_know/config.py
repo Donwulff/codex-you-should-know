@@ -1,3 +1,4 @@
+import errno
 import os
 import tomllib
 from dataclasses import dataclass, fields
@@ -26,19 +27,34 @@ class Config:
 
 
 def data_directory(override: str | None = None) -> Path:
-    if override or os.environ.get("YSK_DATA_DIR"):
-        return Path(override or os.environ["YSK_DATA_DIR"]).expanduser().resolve()
-    return Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "you-should-know"
+    try:
+        if override or os.environ.get("YSK_DATA_DIR"):
+            directory = Path(override or os.environ["YSK_DATA_DIR"]).expanduser().resolve()
+        else:
+            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+            directory = home / "you-should-know"
+        # Non-strict resolve leaves symlink loops unresolved on Python 3.13 and newer.
+        # The default CODEX_HOME path is not resolved at all.
+        try:
+            directory.stat()
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise
+        return directory
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"Cannot resolve data directory: {error}") from error
 
 
 def load_config(directory: Path) -> Config:
     path = directory / "config.toml"
-    if not path.exists():
-        return Config()
     try:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return Config()
         with path.open("rb") as file:
             data = tomllib.load(file)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise ConfigError(f"Cannot read {path}: {error}") from error
     unknown = data.keys() - {field.name for field in fields(Config)}
     if unknown:

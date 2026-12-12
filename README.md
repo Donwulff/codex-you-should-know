@@ -75,8 +75,8 @@ You can inspect transcript health in `status`:
 
 - Each session reports `unknown_record_types`, counting skipped record types in its latest successful full read, and `consecutive_transcript_failures`, counting failed review checks since its last successful read. Repeated reads do not accumulate unknown-type counts. Cadence and budget skips leave the failure count unchanged.
 - `unreviewable_sessions` lists every session with at least `transcript_failure_threshold` consecutive failures; the threshold is 3.
-- `recent_transcript_errors` contains the latest 20 checks with read errors, including recovered retries. Each error records the path, file size, modification time in nanoseconds, physical line number, byte offset when available, and an escaped representation of the failing line's first 200 bytes. Unavailable metadata is null. Reply-menu read failures appear with phase `reply`; they do not increment the review failure counter.
-- `recent_evidence_rejections` contains the latest 20 checks with rejected evidence. Diagnostics include the reason, escaped quotes, source labels, and an approximate nearest match with a similarity ratio and differing spans. Quote and match displays are capped at 500 characters; at most eight quotes and eight differences per quote are retained, with omitted counts. Approximate matches are diagnostic only and never make a quote valid.
+- `recent_transcript_errors` contains at most `--limit` (default 20) of the latest checks with read errors, including recovered retries, after any `--cwd` filter. Each error records the path, file size, modification time in nanoseconds, physical line number, byte offset when available, and an escaped representation of the failing line's first 200 bytes. Unavailable metadata is null. Reply-menu read failures appear with phase `reply`; they do not increment the review failure counter.
+- `recent_evidence_rejections` contains at most `--limit` (default 20) of the latest checks with rejected evidence, after any `--cwd` filter. Diagnostics include the reason, escaped quotes, source labels, and an approximate nearest match with a similarity ratio and differing spans. Each difference has an `operation` (`replace`, `delete` or `insert`) and half-open `quote_span` and `match_span` character offsets into the unescaped text, the quote's first 500 characters and the matched window, not into the escaped displays. An escape such as `\n` or `\u00e9` before a difference shifts where it falls in the display. Quote and match displays are capped at 500 characters; at most eight quotes and eight differences per quote are retained, with omitted counts. Approximate matches are diagnostic only and never make a quote valid.
 
 When a parsed review or confirmation response fails validation, its check also
 stores `diagnostics.rejected_response`. The `json` field is an ASCII-escaped JSON
@@ -95,7 +95,7 @@ stage, and the effective timeout in `diagnostics.backend`. Recognized retry
 delays appear there too. Raw stderr is not retained. A timeout does not establish
 whether networking, inference, or shutdown stalled.
 
-Each affected check also carries its own `diagnostics` object in `recent_checks`. `--limit` applies separately to `recent_checks`, `recent_transcript_errors`, and `recent_evidence_rejections`; it does not limit totals or candidate counts. Diagnostics expire with their check records under `retention_days`. Historical records have no reconstructed diagnostics.
+Each affected check also carries its own `diagnostics` object in `recent_checks`. `--limit` applies separately to `recent_checks`, `recent_transcript_errors`, and `recent_evidence_rejections`; it does not limit totals or candidate counts. The `sessions` list holds at most 20 sessions, the most recently checked ones after any `--cwd` filter, whatever `--limit` says; `unreviewable_sessions` has no cap. Diagnostics expire with their check records under `retention_days`. Historical records have no reconstructed diagnostics.
 
 A failed transcript read gets one retry after 100 ms when the check deadline permits. If it still fails, automatic checks record `transcript_unavailable`. Reads before a reviewer request spend no model-call budget; a request already made before a later read failure remains counted. A pending candidate stays pending if confirmation could not start; a failed read after confirmation starts prevents publication and withdraws it. Manual checks still return an error and a nonzero exit status. This retry mitigates transient unavailability; the cause of the observed historical line-1 failures remains unknown. Codex v0.164.0 [appends rollout records](https://github.com/openai/codex/blob/rust-v0.164.0/codex-rs/rollout/src/recorder.rs#L2077-L2080), and its [hook transcript path points to the current rollout](https://github.com/openai/codex/blob/rust-v0.164.0/codex-rs/core/src/session/mod.rs#L5445-L5463).
 
@@ -116,9 +116,9 @@ Start a new session after updating. Review and trust any new or modified definit
 
 ## Use
 
-Continue working in Codex. After six completed tools, the plugin can start a background review. With no pending candidate, a review looks for one new concern. A concern first becomes a pending candidate. At the next eligible check or at turn end, a separate confirmation review checks that candidate against the conversation added since the first review. While a candidate is pending, eligible checks confirm it rather than search for another concern. A successful finding normally uses two model calls: the initial review and one confirmation. Both reviews use the supplied conversation log; they do not independently inspect your system.
+Continue working in Codex. After six completed tools by default (`every_n_tools`), the plugin can start a background check. A finding first becomes a hidden pending candidate. At the next eligible check or at turn end, the reviewer checks the candidate against subsequent conversation activity and the assistant's latest messages. Only a concern that remains unresolved and undisclosed becomes a visible note. This adds one confirmation call per candidate, not per check. Both reviews use the supplied conversation log and cannot inspect your system independently.
 
-When the conversation exceeds the input limits, the plugin prioritizes the latest three user messages and two final assistant replies, then fills remaining space with recent activity in its original order. This keeps current requests and recent disclosures visible during long tool sequences and resumed conversations. Both transcript clipping and the final prompt byte limit preserve these priorities. Long messages can still be shortened, and older requirements can fall outside the excerpt; the reviewer must not infer a problem from omitted context alone.
+When the conversation exceeds the input limits (`max_context_chars` characters, 60,000 by default), the plugin prioritizes the latest three user messages and two final assistant replies, then fills remaining space with recent activity in its original order. This keeps current requests and recent disclosures visible during long tool sequences and resumed conversations. Both transcript clipping and the final prompt byte limit preserve these priorities. Long messages can still be shortened, and older requirements can fall outside the excerpt; the reviewer must not infer a problem from omitted context alone.
 
 Initial findings about work still in progress are recorded as suppressed. If confirmation finds the concern fixed, disclosed, still being worked on, or unsupported, the candidate is recorded as withdrawn, with a reason. Confirmation failures caused by a reviewer rate limit, timeout, recognized connection error, or a Codex executable that cannot start retain the candidate for a later confirmation. Other confirmation failures withdraw it. Neither path shows an unconfirmed finding. If the call budget, rate-limit pause, or check time limit prevents confirmation from starting, the candidate stays pending for the next eligible check. At turn end, the plugin reports that pending state instead of silently losing the candidate.
 
@@ -128,10 +128,7 @@ Published notes are not automatically reassessed or marked resolved by later rev
 
 The end-of-turn hook waits for an outstanding review, then reviews the finished turn or confirms a pending candidate even during the background review cooldown. This lets the reviewer reassess work it previously suppressed as still in progress. Call budgets still apply, and an unchanged excerpt does not start another review. A final check also covers turns without tools. Confirmed notes appear after a subsequent tool or at turn end, and queued notes survive a restart. Set `final_check = false` to skip blocking reviews and confirmations at turn end; queued notes still appear, while candidates wait for the next eligible background check.
 
-The check deadline covers lock waiting, transcript reading, review, and confirmation.
-An end-of-turn review can use all remaining time. Confirmation waits for a later
-check when less than 10 seconds remain, or less than half the configured timeout
-when that is smaller.
+Lock waiting, transcript reading, review, and confirmation share the configured check deadline (`timeout_seconds`, 90 by default). Initial reviews can use the full remaining time, including at turn end. If an initial review cites text absent from its conversation excerpt, it can retry once with instructions to use shorter verbatim quotes. The retry and confirmation each need at least 10 seconds remaining, or half the configured timeout when that is smaller. The retry counts against the model-call budget and the rejected attempt appears in status as `retrying`. If confirmation is deferred, the candidate stays pending for the next eligible check.
 
 When a reviewer reports a rate limit, automatic checks using the same requested
 model pause across sessions sharing the data directory. The pause is 1–3,600
@@ -144,7 +141,7 @@ Automatic hooks skip local `codex exec` (including `codex e` and `codex exec res
 
 Detection uses the current Codex process on Linux, WSL, and macOS. A thread created by `exec` can receive automatic checks when resumed interactively. Unrecognized clients, shared app servers, unreadable process information, and unfamiliar command-line options retain automatic checks. Put image arguments after the subcommand, as in `codex exec --image picture.png`, for reliable detection.
 
-Background checks are at least 120 seconds apart. By default, each session has a rolling budget of 30 model calls per hour, including confirmation calls and failed requests. Unchanged excerpts, failed process launches, and other checks that make no model request do not spend that budget. Failed launches retain the normal background retry interval. When the budget is exhausted, the plugin shows one notice and retains pending candidates. Calls become available again as earlier calls leave the rolling hour. An explicitly configured `max_checks_per_session` still applies as an additional lifetime limit, including resumed sessions.
+By default, background checks are at least 120 seconds apart (`min_interval_seconds`), and each session has a rolling budget of 30 model calls per hour (`max_checks_per_hour`), including confirmation calls and failed requests. Unchanged excerpts, failed process launches, and other checks that make no model request do not spend that budget. Failed launches retain the normal background retry interval. When the budget is exhausted, the plugin shows one notice and retains pending candidates. Calls become available again as earlier calls leave the rolling hour. An explicitly configured `max_checks_per_session` still applies as an additional lifetime limit, including resumed sessions.
 
 The reviewer looks for useful, concrete mistakes, overlooked constraints, and
 tradeoffs demonstrated by tool results. Modest costs, wasted effort, unavailable
@@ -180,7 +177,7 @@ The initial reply options appear when the turn finishes. Use the `ysk` prefix to
 | `ysk 2` | Mark the topic as known so it stays suppressed while retained. |
 | `ysk 3` | Dismiss the note and suppress its topic while retained. |
 
-Bare numbers and phrases such as `tell me more` and `dismiss` also work unless the assistant's latest message ends with a question or includes numbered or lettered choices. In those cases, the menu asks for `ysk N`, and unprefixed answers reach the assistant. The prefix is also required when the transcript is unavailable. Reply shortcuts expire after ten minutes; continuing ordinary work pauses them until the next end-of-turn menu.
+Bare numbers and phrases such as `tell me more` and `dismiss` also work unless the assistant's latest message ends with a question or includes numbered or lettered choices. In those cases, the menu asks for `ysk N`, and unprefixed answers reach the assistant. The prefix is also required when the transcript is unavailable. By default, reply shortcuts expire ten minutes after the latest menu appears (`reply_timeout_seconds`, 600 seconds); continuing ordinary work pauses them until the next end-of-turn menu.
 
 After you choose **1**, the plugin displays the explanation and evidence with only these options:
 
@@ -192,7 +189,7 @@ To include feedback, reply "4 your message".
 
 The numbers keep the same meaning between menus. Chat becomes available only after you read the details. You can use `dismiss` or `chat in main session` instead of a number.
 
-These replies act on the most recent displayed note in the current session. Every turn-end menu includes the note's summary, even if a notification was already sent during tool activity. If you continue ordinary work, the note returns at the next turn end with compact choices. Before you read the details, the reminder looks like this:
+These replies act on the most recent displayed note in the current session. Every turn-end menu includes the note's summary, even if the notification already appeared during the turn. The full explanation appears only when you ask for details. If you continue ordinary work, the note returns at the next turn end with compact choices. Before you read the details, the reminder looks like this:
 
 ```text
 You Should Know [8f31a7c62b40] · Your previous settings were deleted.
@@ -304,7 +301,21 @@ Manual checks record the invoking working directory for the supplied session, so
 
 Identical topic labels, ignoring whitespace and case, are suppressed across sessions and projects sharing the data directory. Path punctuation remains significant. The reviewer sees summaries and statuses of up to 40 recent notes, plus a separate list of known and dismissed topic labels within the prompt byte budget. Older known topics can remain in that list after their summaries leave recent history.
 
-By default, state untouched for 30 days is pruned at turn end and when you run `status`, including old notes, candidates, sessions, reminders, interactions, and check history. Pruning also removes obsolete review lock files only when no review holds them. Set `retention_days` to change the period. Pruned topics can appear again, and there is no reopen action for retained notes.
+Retention is opportunistic, not a background deletion deadline. `status` attempts to prune the
+selected data directory before filtering its output; `status --cwd PATH` still
+targets eligible records from every project in that directory. Cleanup is skipped
+while an active review holds the pruning guard. Stop-hook cleanup
+runs only when an enabled, interactive, unmuted hook reaches that step; disabled,
+noninteractive or muted hooks do not prune. Run `status` against the same data directory to clean
+up retained state even when hooks are disabled.
+
+The default `retention_days = 30` is an age threshold: records exactly at the
+cutoff are retained. Notes, candidates, sessions and mutes use their last-touch
+time; check history uses creation time. Reminders and interactions are removed
+when their note is pruned or their session expires, not simply at their own age.
+Pruning removes obsolete review lock files only when no review holds them.
+Set `retention_days` to change the threshold. Pruned topics can appear again,
+and there is no reopen action for retained notes.
 
 ## Configure
 
@@ -323,6 +334,21 @@ retention_days = 30
 debug = false
 review_instructions = ""
 ```
+
+Integer settings accept these inclusive ranges:
+
+| Setting | Accepted values |
+| --- | --- |
+| `every_n_tools` | 1 to 1000 |
+| `min_interval_seconds` | 0 to 86400 |
+| `max_checks_per_session` | 1 to 1000 |
+| `max_checks_per_hour` | 1 to 1000 |
+| `timeout_seconds` | 1 to 105 |
+| `max_context_chars` | 1000 to 200000 |
+| `retention_days` | 1 to 3650 |
+| `reply_timeout_seconds` | 1 to 86400 |
+
+`enabled`, `final_check` and `debug` take `true` or `false`, not `1` or `0`. Any of these six problems makes the whole file invalid: the file can't be read or parsed as TOML, it has an unknown key, `enabled`, `final_check` or `debug` is not a boolean, an integer setting is not an integer or is outside its range, `model` is not a string or is blank, or `review_instructions` is not a string or is longer than 8,000 characters. Hooks then skip reviews and show the error once per session until the file changes, and `status`, `notes`, `show`, `know`, `dismiss` and `check` exit with status 1.
 
 To keep the reviewer on a specific model, add a top-level setting such as `model = "gpt-6.1-sol"` to this plugin config file. This setting wins for automatic and manual checks, including over a manual `--model` argument. Without it, automatic checks use the model selected for the active chat, supplied by Codex in the hook's `model` field. Changing that chat with `/model` also changes its automatic reviewer model. Manual checks accept `--model gpt-6.1-sol` and do not read the model from the transcript.
 
@@ -388,13 +414,7 @@ Codex's background services can stay running; you do not need to kill them.
 python3 scripts/dev_update.py
 ```
 
-The script needs Git, an authenticated Codex CLI, and [uv](https://docs.astral.sh/uv/).
-It fetches your branch's tracked upstream and merges new commits when possible,
-temporarily saving and restoring staged, unstaged, and untracked work. A conflicting
-upstream merge is aborted and your work restored. If your local edits conflict
-with a successful merge, the script stops with the edits retained in a Git stash
-and instructions to inspect the conflict. It never installs after a merge or
-validation failure.
+The updater requires Git, [uv](https://docs.astral.sh/uv/), and an authenticated Codex CLI. It fetches and merges your branch's tracked upstream, temporarily saving and restoring staged, unstaged, and untracked work. If the merge conflicts, it aborts the merge and restores your work. If restoring your edits conflicts with a successful merge, it stops and retains the edits in a Git stash. If dirty work does not produce a new stash, such as changes only inside a nested repository, it stops before merging and leaves existing stashes untouched. It never installs after a merge or validation failure.
 
 It installs the locked development dependencies, runs tests, lint, formatting,
 type and whitespace checks, and builds a separate plugin bundle. The bundle gets

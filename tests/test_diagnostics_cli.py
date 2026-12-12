@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 from dataclasses import replace
 
@@ -99,6 +100,46 @@ def test_clear_review_diagnostics_survive_restart_and_appear_in_status(
     assert len(calls) == 1
 
 
+def test_status_large_history_respects_sqlite_bind_limit(
+    state, finding, tmp_path, monkeypatch, capsys
+):
+    project = str(tmp_path / "project")
+    state.observe("s", False, cwd=project)
+    now = time.time()
+    links = []
+    for i in range(9):
+        candidate = state.candidate("s", replace(finding, topic=f"topic {i}"), now, "fixture", 0)
+        note = state.publish_candidate(candidate, now)
+        assert note is not None
+        links.append((candidate, note))
+        state.record_check(
+            "s",
+            "Stop",
+            "error",
+            now,
+            0,
+            candidate_id=candidate,
+            note_id=note,
+            diagnostics={
+                "transcript_errors": [{"line_number": i}],
+                "evidence_rejection": {"reason": "synthetic fixture"},
+            },
+        )
+
+    class CappedState(State):
+        def __init__(self, directory):
+            super().__init__(directory)
+            self.connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 4)
+
+    monkeypatch.setattr(cli, "State", CappedState)
+    assert cli.main(["status", "--cwd", project, "--limit", "12"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["total_checks"] == 9
+    for section in ("recent_checks", "recent_transcript_errors", "recent_evidence_rejections"):
+        records = report[section]
+        assert [(row["candidate"]["id"], row["note"]["id"]) for row in records] == links[::-1]
+
+
 def test_invalid_classification_records_error_instead_of_silent_clear(
     state, transcript, monkeypatch
 ):
@@ -189,6 +230,23 @@ def test_status_scopes_history_before_limiting_and_keeps_skips_in_totals(state, 
     report = json.loads(capsys.readouterr().out)
     assert [row["outcome"] for row in report["recent_checks"]] == ["skipped"]
     assert report["total_checks"] == 3
+
+
+@pytest.mark.parametrize("limit", ["1", "20", "50"])
+def test_status_session_list_ignores_history_limit(state, capsys, limit):
+    now = time.time()
+    for index in range(25):
+        state.observe(f"s{index}", False)
+        state.begin(f"s{index}", now + index)
+    assert cli.main(["status", "--limit", limit]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [row["session_id"] for row in report["sessions"]] == [f"s{i}" for i in range(24, 4, -1)]
+
+
+def test_show_help_names_current_alert(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["show", "--help"])
+    assert "You Should Know alert" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("limit", ["0", "-1", "abc", "1.5"])

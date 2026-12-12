@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -20,7 +21,14 @@ def _canonical_cwd(cwd: str) -> str:
     if not cwd:
         return ""
     try:
-        return str(Path(cwd).expanduser().resolve())
+        path = Path(cwd).expanduser().resolve()
+        # Python 3.13's non-strict resolve no longer rejects symlink loops.
+        try:
+            path.stat()
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise
+        return str(path)
     except (OSError, RuntimeError) as error:
         raise ValueError(f"Cannot resolve working directory: {cwd}") from error
 
@@ -58,7 +66,8 @@ class State:
         os.close(descriptor)
         self.connection = sqlite3.connect(path, timeout=5)
         self.connection.row_factory = sqlite3.Row
-        self.connection.create_function("canonical_cwd", 1, _stored_cwd)
+        self._report_cwd_cache: dict[str | None, str] | None = None
+        self.connection.create_function("canonical_cwd", 1, self._resolve_stored_cwd)
         self.connection.executescript("""
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id TEXT PRIMARY KEY,
@@ -141,6 +150,7 @@ class State:
                 model_source TEXT,
                 diagnostics TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE INDEX IF NOT EXISTS checks_created_at ON checks(created_at);
             CREATE TABLE IF NOT EXISTS hook_events (
                 session_id TEXT NOT NULL,
                 event TEXT NOT NULL,
@@ -194,6 +204,8 @@ class State:
                     self.connection.execute(
                         "ALTER TABLE reminders ADD COLUMN expanded INTEGER NOT NULL DEFAULT 0"
                     )
+            # Schema reads are shared only within this initialization, not across connections.
+            table_columns: dict[str, set[str]] = {}
             for table, name, declaration in (
                 ("sessions", "touched_at", "REAL NOT NULL DEFAULT 0"),
                 ("sessions", "cwd", "TEXT NOT NULL DEFAULT ''"),
@@ -212,9 +224,14 @@ class State:
                 ("checks", "candidate_id", "INTEGER"),
                 ("checks", "note_id", "TEXT"),
             ):
-                columns = self.connection.execute(f"PRAGMA table_info({table})").fetchall()
-                if not any(column["name"] == name for column in columns):
+                if table not in table_columns:
+                    table_columns[table] = {
+                        column["name"]
+                        for column in self.connection.execute(f"PRAGMA table_info({table})")
+                    }
+                if name not in table_columns[table]:
                     self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+                    table_columns[table].add(name)
                     if table == "interactions":
                         self.connection.execute("UPDATE interactions SET ready = 0")
                     elif table == "notes":
@@ -291,12 +308,14 @@ class State:
                     "DELETE FROM transcript_retries WHERE session_id = ?", (session_id,)
                 )
 
-    def begin(self, session_id: str, now: float) -> int:
+    def begin(self, session_id: str, now: float, *, consume_events: bool = True) -> int:
         with self.connection:
             self.connection.execute(
-                "UPDATE sessions SET checked_events = events, attempts = attempts + 1, "
+                "UPDATE sessions SET "
+                "checked_events = CASE WHEN ? THEN events ELSE checked_events END, "
+                "attempts = attempts + 1, "
                 "last_attempt = ?, touched_at = ? WHERE session_id = ?",
-                (now, now, session_id),
+                (consume_events, now, now, session_id),
             )
             cursor = self.connection.execute(
                 "INSERT INTO attempts(session_id, created_at) VALUES (?, ?)", (session_id, now)
@@ -508,6 +527,12 @@ class State:
             )
 
     def muted(self, session_id: str, cwd: str = "") -> bool:
+        """Use explicit cwd or the last recorded path; without either, check session mutes only."""
+        if not cwd:
+            row = self.connection.execute(
+                "SELECT cwd FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            cwd = row["cwd"] if row is not None else ""
         project = str(Path(cwd).resolve()) if cwd else ""
         with self.connection:
             cursor = self.connection.execute(
@@ -742,6 +767,14 @@ class State:
                 )
             return result
 
+    def _resolve_stored_cwd(self, cwd: str | None) -> str:
+        cache = self._report_cwd_cache
+        if cache is None:
+            return _stored_cwd(cwd)
+        if cwd not in cache:
+            cache[cwd] = _stored_cwd(cwd)
+        return cache[cwd]
+
     @staticmethod
     def _cwd_filter(cwd: str | None) -> tuple[str, tuple[str, ...]]:
         if cwd is None:
@@ -777,10 +810,12 @@ class State:
         return [{**dict(row), "cwd": _stored_cwd(row["cwd"])} for row in rows]
 
     def _hydrate_checks(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        # Resolve repeated directories once per list, without retaining stale filesystem state.
+        directories = {cwd: _stored_cwd(cwd) for cwd in dict.fromkeys(row["cwd"] for row in rows)}
         checks = [
             {
                 **dict(row),
-                "cwd": _stored_cwd(row["cwd"]),
+                "cwd": directories[row["cwd"]],
                 "model_called": bool(row["model_called"]),
                 "usage_reported": bool(row["usage_reported"]),
                 "diagnostics": json.loads(row["diagnostics"]),
@@ -797,15 +832,20 @@ class State:
             identifiers = [identifier for identifier in identifiers if identifier is not None]
             if not identifiers:
                 continue
-            placeholders = ",".join("?" for _ in identifiers)
-            related = {
-                row["id"]: dict(row)
-                for row in self.connection.execute(
-                    f"SELECT id, session_id, status, topic, summary{extra} FROM {table} "
-                    f"WHERE id IN ({placeholders})",
-                    identifiers,
+            # The history limit can exceed this connection's SQL parameter limit.
+            batch_size = max(1, self.connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+            related = {}
+            for start in range(0, len(identifiers), batch_size):
+                batch = identifiers[start : start + batch_size]
+                placeholders = ",".join("?" for _ in batch)
+                related.update(
+                    (row["id"], dict(row))
+                    for row in self.connection.execute(
+                        f"SELECT id, session_id, status, topic, summary{extra} FROM {table} "
+                        f"WHERE id IN ({placeholders})",
+                        batch,
+                    )
                 )
-            }
             for item in checks:
                 record = related.get(item[f"{field}_id"])
                 if record is not None and record["session_id"] == item["session_id"]:
@@ -858,6 +898,19 @@ class State:
     ) -> dict[str, Any]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("History limit must be a positive integer")
+        if cwd is None:
+            return self._diagnostics(cwd, limit=limit, include_skipped=include_skipped)
+
+        # The scoped queries revisit sessions and project mutes. Share filesystem
+        # resolutions for this report only; the next report must see symlink changes.
+        previous_cache = self._report_cwd_cache
+        self._report_cwd_cache = {}
+        try:
+            return self._diagnostics(cwd, limit=limit, include_skipped=include_skipped)
+        finally:
+            self._report_cwd_cache = previous_cache
+
+    def _diagnostics(self, cwd: str | None, *, limit: int, include_skipped: bool) -> dict[str, Any]:
         scope, params = self._cwd_filter(cwd)
 
         def recent_checks(condition: str = "1") -> list[dict[str, Any]]:
@@ -1000,13 +1053,11 @@ class State:
             if not acquired:
                 return removed
             with self._transaction():
-                stale_sessions = [
-                    row["session_id"]
-                    for row in self.connection.execute(
-                        "SELECT session_id FROM sessions WHERE touched_at < ?", (cutoff,)
-                    )
-                ]
-                for table in ("notes", "candidates", "sessions", "mutes"):
+                stale_sessions = "SELECT session_id FROM sessions WHERE touched_at < ?"
+                has_stale_sessions = self.connection.execute(
+                    f"SELECT EXISTS ({stale_sessions})", (cutoff,)
+                ).fetchone()[0]
+                for table in ("notes", "candidates", "mutes"):
                     cursor = self.connection.execute(
                         f"DELETE FROM {table} WHERE touched_at < ?", (cutoff,)
                     )
@@ -1016,32 +1067,41 @@ class State:
                         f"DELETE FROM {table} WHERE created_at < ?", (cutoff,)
                     )
                     removed[table] = cursor.rowcount
-                removed["transcript_retries"] = self.connection.execute(
-                    "DELETE FROM transcript_retries WHERE session_id NOT IN "
-                    "(SELECT session_id FROM sessions)"
-                ).rowcount
                 removed["reviewer_backoff"] = self.connection.execute(
                     "DELETE FROM reviewer_backoff WHERE retry_at <= ?", (now,)
                 ).rowcount
                 removed["hook_events"] = self.connection.execute(
                     "DELETE FROM hook_events WHERE seen_at < ?", (cutoff,)
                 ).rowcount
+                # Match children against expired sessions before deleting those
+                # sessions, without issuing a separate statement for each ID.
                 for table in ("reminders", "interactions", "notifications"):
                     removed[table] = self.connection.execute(
                         f"DELETE FROM {table} WHERE note_id IS NOT NULL "
                         "AND note_id NOT IN (SELECT id FROM notes)"
                     ).rowcount
-                    for session_id in stale_sessions:
+                    if has_stale_sessions:
                         removed[table] += self.connection.execute(
-                            f"DELETE FROM {table} WHERE session_id = ?", (session_id,)
+                            f"DELETE FROM {table} WHERE session_id IN ({stale_sessions})",
+                            (cutoff,),
                         ).rowcount
                 removed["notifications"] += self.connection.execute(
                     "DELETE FROM notifications WHERE created_at < ?", (cutoff,)
                 ).rowcount
-                for session_id in stale_sessions:
+                removed["sessions"] = 0
+                if has_stale_sessions:
                     self.connection.execute(
-                        "DELETE FROM mutes WHERE scope = 'session' AND target = ?", (session_id,)
+                        "DELETE FROM mutes WHERE scope = 'session' "
+                        f"AND target IN ({stale_sessions})",
+                        (cutoff,),
                     )
+                    removed["sessions"] = self.connection.execute(
+                        "DELETE FROM sessions WHERE touched_at < ?", (cutoff,)
+                    ).rowcount
+                removed["transcript_retries"] = self.connection.execute(
+                    "DELETE FROM transcript_retries WHERE session_id NOT IN "
+                    "(SELECT session_id FROM sessions)"
+                ).rowcount
             active_keys = {
                 hashlib.sha256(row["session_id"].encode()).hexdigest()
                 for row in self.connection.execute("SELECT session_id FROM sessions")

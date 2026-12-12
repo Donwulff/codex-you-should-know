@@ -11,10 +11,10 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from . import backend
 from .assessment import (
     AssessmentError,
     Finding,
+    MissingEvidenceQuote,
     evidence_diagnostics,
     parse_confirmation,
     parse_finding,
@@ -24,7 +24,6 @@ from .assessment import (
 )
 from .config import Config, ConfigError, data_directory, load_config
 from .host import noninteractive_host
-from .shortcuts import configure_shortcuts
 from .state import Session, State, review_lock
 from .transcript import (
     TranscriptChanged,
@@ -36,6 +35,14 @@ from .transcript import (
 
 SCHEMA = Path(__file__).resolve().parents[2] / "resources" / "finding.schema.json"
 CONFIRMATION_SCHEMA = SCHEMA.with_name("confirmation.schema.json")
+
+
+def _assessment_diagnostics(response: object, transcript: str, reason: str) -> dict[str, Any]:
+    diagnostics = {"rejected_response": rejected_response_diagnostics(response)}
+    rejected = evidence_diagnostics(response, transcript, reason)
+    if rejected is not None:
+        diagnostics["evidence_rejection"] = rejected
+    return diagnostics
 
 
 def eligible(session: Session, config: Config, event: str, now: float, force: bool) -> bool:
@@ -69,6 +76,8 @@ def check(
     model: str | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
+    from . import backend
+
     started = time.monotonic()
     deadline = started + config.timeout_seconds
     session = state.observe(session_id, event == "PostToolUse")
@@ -77,6 +86,8 @@ def check(
     attempt_id: int | None = None
     phase = "review"
     diagnostics: dict[str, Any] = {}
+    response: object = None
+    evidence_transcript = ""
     transcript_available: bool | None = None
     full_read = False
     unknown_types: dict[str, int] = {}
@@ -206,6 +217,27 @@ def check(
         reason = "reviewer rate limit backoff"
         return hold(candidate, reason) if candidate else outcome("skipped", reason)
 
+    def request_review(prompt: str, schema: Path, remaining: float) -> backend.ReviewResponse:
+        nonlocal model_called, response, usage
+        model_called = True
+        usage = {}
+        result = backend.review(prompt, schema, model=selected_model, timeout=remaining)
+        response = result
+        usage = getattr(result, "usage", {})
+        return result
+
+    def review_finding(
+        prompt: str, remaining: float, suppressed: list[dict]
+    ) -> tuple[Finding | None, backend.ReviewResponse]:
+        result = request_review(prompt, SCHEMA, remaining)
+        finding = parse_finding(
+            result,
+            evidence_transcript,
+            suppressed=suppressed,
+            diagnostics=diagnostics,
+        )
+        return finding, result
+
     if not config.enabled or state.muted(session_id, session.cwd):
         return outcome("skipped", "disabled or muted")
     if event == "Stop" and not force and not config.final_check:
@@ -239,8 +271,6 @@ def check(
                 )
             return outcome("skipped", "cadence or cooldown")
         confirming = False
-        response: object = None
-        evidence_transcript = ""
         try:
             transcript, offset, checkpoint = read()
             digest = hashlib.sha256(transcript.encode()).hexdigest()
@@ -264,10 +294,11 @@ def check(
             if not candidate:
                 if not budget():
                     return outcome("skipped", "budget exhausted")
+                previous, known_topics = state.previous(), state.known_topics()
                 prompt, evidence_transcript = prepare_prompt(
                     transcript,
-                    state.previous(),
-                    state.known_topics(),
+                    previous,
+                    known_topics,
                     review_instructions=config.review_instructions,
                 )
                 remaining = deadline - time.monotonic()
@@ -276,19 +307,66 @@ def check(
                 deferred = backoff(None)
                 if deferred:
                     return deferred
-                attempt_id = state.begin(session_id, time.time())
-                model_called = True
-                response = backend.review(
-                    prompt,
-                    SCHEMA,
-                    model=selected_model,
-                    timeout=remaining,
-                )
-                usage = getattr(response, "usage", {})
                 suppressed: list[dict] = []
-                finding = parse_finding(
-                    response, evidence_transcript, suppressed=suppressed, diagnostics=diagnostics
-                )
+                attempt_id = state.begin(session_id, time.time())
+                try:
+                    finding, review_response = review_finding(prompt, remaining, suppressed)
+                except MissingEvidenceQuote as error:
+                    minimum = min(10, config.timeout_seconds / 2)
+                    if deadline - time.monotonic() < minimum:
+                        raise
+                    retry_prompt, retry_transcript = prepare_prompt(
+                        transcript,
+                        previous,
+                        known_topics,
+                        review_instructions=config.review_instructions,
+                        retry_evidence=True,
+                    )
+                    retry_at = time.time()
+                    if not force and (
+                        not state.budget_available(session_id, config, retry_at)
+                        or state.reviewer_retry_at(selected_model) > retry_at
+                    ):
+                        raise
+                    if deadline - time.monotonic() < minimum:
+                        raise
+                    retry_attempt = state.begin(session_id, retry_at, consume_events=False)
+                    backed_off = not force and state.reviewer_retry_at(selected_model) > time.time()
+                    retry_started = time.monotonic()
+                    remaining = deadline - retry_started
+                    if backed_off or remaining < minimum:
+                        state.cancel_attempt(session_id, retry_attempt)
+                        raise
+                    attempt_id = retry_attempt
+                    rejected_response, rejected_transcript, rejected_usage = (
+                        response,
+                        evidence_transcript,
+                        usage,
+                    )
+                    first_latency = retry_started - started
+                    started, evidence_transcript = retry_started, retry_transcript
+                    try:
+                        finding, review_response = review_finding(
+                            retry_prompt, remaining, suppressed
+                        )
+                    finally:
+                        reason = str(error)
+                        state.record_check(
+                            session_id,
+                            event,
+                            "retrying",
+                            retry_at,
+                            first_latency,
+                            rejected_usage,
+                            reason,
+                            phase,
+                            model_called=True,
+                            model=selected_model,
+                            model_source=model_source,
+                            diagnostics=_assessment_diagnostics(
+                                rejected_response, rejected_transcript, reason
+                            ),
+                        )
                 state.finish(session_id, time.time(), digest)
                 suppressed_id = None
                 for item in suppressed:
@@ -320,7 +398,7 @@ def check(
                     offset,
                     status="suppressed" if duplicate else "pending",
                     reason="topic already recorded" if duplicate else "awaiting confirmation",
-                    assistant_claim=response["finding"]["assistant_claim"],
+                    assistant_claim=review_response["finding"]["assistant_claim"],
                     checkpoint=checkpoint,
                 )
                 if duplicate:
@@ -359,17 +437,9 @@ def check(
             if deferred:
                 return deferred
             attempt_id = state.begin(session_id, time.time())
-            model_called = True
             confirming = True
-            response = backend.review(
-                prompt,
-                CONFIRMATION_SCHEMA,
-                model=selected_model,
-                timeout=remaining,
-            )
-            usage = getattr(response, "usage", {})
             confirmed, reason = parse_confirmation(
-                response,
+                request_review(prompt, CONFIRMATION_SCHEMA, remaining),
                 evidence_transcript,
                 assistant_claim=candidate["assistant_claim"],
             )
@@ -423,10 +493,7 @@ def check(
                         backend_diagnostics.get("retry_after_seconds", 300),
                     )
             if isinstance(error, AssessmentError):
-                diagnostics["rejected_response"] = rejected_response_diagnostics(response)
-                rejected = evidence_diagnostics(response, evidence_transcript, detail)
-                if rejected is not None:
-                    diagnostics["evidence_rejection"] = rejected
+                diagnostics.update(_assessment_diagnostics(response, evidence_transcript, detail))
             if candidate and confirming and not transient:
                 state.resolve_candidate(
                     candidate["id"], "withdrawn", f"Confirmation failed: {detail}", time.time()
@@ -514,7 +581,7 @@ def notifications(
     session_id: str,
     ready: bool = False,
     turn_id: str | None = None,
-    explicit_only: bool = False,
+    explicit_only: bool | Callable[[], bool] = False,
 ) -> dict[str, str]:
     pending, active = state.deliver(session_id, ready, turn_id)
     messages = []
@@ -530,7 +597,9 @@ def notifications(
         if active["id"] not in shown:
             messages.append(hook_result({"status": "finding", "note": active})["systemMessage"])
         reminder = any(item.get("reminder") for item in pending)
-        if explicit_only:
+        # Reading the transcript is only needed if an active reply hint is shown.
+        explicit = explicit_only() if callable(explicit_only) else explicit_only
+        if explicit:
             messages.append(EXPLICIT_DETAIL_HINT if active["expanded"] else EXPLICIT_REPLY_HINT)
         elif active["expanded"]:
             messages.append(DETAIL_REMINDER_HINT if reminder else DETAIL_HINT)
@@ -550,7 +619,8 @@ def assistant_waiting(
         if on_error is not None:
             on_error(error)
         return True
-    if message.endswith("?"):
+    # Also full-width (U+FF1F, common in Chinese and Japanese) and Arabic (U+061F) marks.
+    if message.endswith(("?", "\uff1f", "\u061f")):
         return True
     options = re.findall(
         r"(?m)^\s*(?:[-*]\s+)?[*_`]*(?:\d+[.)]|[A-Za-z][.)]|"
@@ -566,7 +636,7 @@ def reply(
     prompt: Any,
     turn_id: str | None = None,
     *,
-    explicit_only: bool = False,
+    explicit_only: bool | Callable[[], bool] = False,
     timeout_seconds: int = 600,
     cwd: str = "",
 ) -> dict[str, Any]:
@@ -596,7 +666,11 @@ def reply(
         separator and REPLY_ACTIONS.get(prefix.strip()) == "chat"
     ):
         action = "chat"
-    if explicit_only and not text.startswith("ysk "):
+    # Bare actions need disambiguation; "more" also needs the next reply hint.
+    prefixed = text.startswith("ysk ")
+    needs_reply_hint = action is not None and (not prefixed or action == "more")
+    explicit = needs_reply_hint and (explicit_only() if callable(explicit_only) else explicit_only)
+    if explicit and not prefixed:
         action = None
     note = state.reply(session_id, action, turn_id, timeout_seconds=timeout_seconds)
     if note is None:
@@ -623,7 +697,7 @@ def reply(
         }
     if action == "more":
         evidence = "\n".join(f"> {quote}" for quote in note["evidence"])
-        hint = EXPLICIT_DETAIL_HINT if explicit_only else DETAIL_HINT
+        hint = EXPLICIT_DETAIL_HINT if explicit else DETAIL_HINT
         message = (
             f"You Should Know [{note['id']}] · {note['summary']}\n\n"
             f"{note['explanation']}\n\nTranscript evidence:\n{evidence}\n\n{hint}"
@@ -640,7 +714,10 @@ def read_event() -> dict[str, Any]:
     raw = sys.stdin.read(2_000_001)
     if len(raw) > 2_000_000:
         raise ValueError("Hook input exceeds 2 MB")
-    event = json.loads(raw)
+    try:
+        event = json.loads(raw)
+    except RecursionError as error:
+        raise ValueError("Hook input exceeds JSON nesting limit") from error
     if not isinstance(event, dict):
         raise ValueError("Hook input must be a JSON object")
     for field in ("session_id", "hook_event_name"):
@@ -691,7 +768,7 @@ def parser() -> argparse.ArgumentParser:
         ("dismiss", "Dismiss a note"),
     ):
         command = commands.add_parser(name, help=help_text)
-        command.add_argument("id", help="Exact note ID from a Heads up warning or notes")
+        command.add_argument("id", help="Exact note ID from a You Should Know alert or notes")
     status = commands.add_parser("status", help="Show settings and recent check outcomes")
     status.add_argument("--cwd", metavar="PATH", help="Limit to this recorded working directory")
     status.add_argument(
@@ -742,11 +819,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     state = None
     event = None
-    directory = data_directory(args.data_dir)
     try:
         if args.command == "shortcuts":
+            from .shortcuts import configure_shortcuts
+
             print(json.dumps(configure_shortcuts(args.action, args.config), indent=2))
             return 0
+        directory = data_directory(args.data_dir)
         event = read_event() if is_hook else None
         if event and event["hook_event_name"] not in {"PostToolUse", "Stop", "UserPromptSubmit"}:
             print("{}")
@@ -791,7 +870,7 @@ def main(argv: list[str] | None = None) -> int:
                 event["session_id"],
                 event.get("prompt"),
                 event.get("turn_id"),
-                explicit_only=assistant_waiting(
+                explicit_only=lambda: assistant_waiting(
                     event.get("transcript_path"), on_error=record_reply_error
                 ),
                 timeout_seconds=config.reply_timeout_seconds,
@@ -802,14 +881,14 @@ def main(argv: list[str] | None = None) -> int:
         elif event and args.command == "notify":
             output = notifications(state, event["session_id"])
         elif event:
-            path = event.get("transcript_path")
-            if not isinstance(path, str) or not path:
+            transcript_path = event.get("transcript_path")
+            if not isinstance(transcript_path, str) or not transcript_path:
                 raise ValueError("Codex did not provide transcript_path; this check cannot run")
             result = check(
                 state,
                 config,
                 event["session_id"],
-                Path(path),
+                Path(transcript_path),
                 event["hook_event_name"],
                 event.get("model"),
             )
@@ -823,7 +902,9 @@ def main(argv: list[str] | None = None) -> int:
                     event["session_id"],
                     ready=True,
                     turn_id=event.get("turn_id"),
-                    explicit_only=assistant_waiting(path, on_error=record_reply_error),
+                    explicit_only=lambda: assistant_waiting(
+                        transcript_path, on_error=record_reply_error
+                    ),
                 )
                 if event["hook_event_name"] == "Stop"
                 else {}
@@ -860,19 +941,28 @@ def main(argv: list[str] | None = None) -> int:
                 if noninteractive_host():
                     print("{}")
                     return 0
-                if state is None:
-                    state = State(directory)
-                state.hook_seen(
-                    event["session_id"],
-                    "PostToolUse:notify" if args.command == "notify" else event["hook_event_name"],
-                    event.get("cwd", ""),
-                )
-                path = directory / "config.toml"
-                metadata = path.stat()
-                key = f"config:{metadata.st_mtime_ns}:{metadata.st_size}"
-                if not state.notice_once(event["session_id"], key):
-                    print("{}")
-                    return 0
+                try:
+                    if state is None:
+                        state = State(directory)
+                    state.hook_seen(
+                        event["session_id"],
+                        "PostToolUse:notify"
+                        if args.command == "notify"
+                        else event["hook_event_name"],
+                        event.get("cwd", ""),
+                    )
+                    path = directory / "config.toml"
+                    try:
+                        metadata = path.stat()
+                    except OSError:
+                        metadata = path.lstat()
+                    key = f"config:{metadata.st_mtime_ns}:{metadata.st_size}"
+                    if not state.notice_once(event["session_id"], key):
+                        print("{}")
+                        return 0
+                except (OSError, ValueError, sqlite3.Error):
+                    # Notice bookkeeping must not hide the original configuration error.
+                    pass
             print(json.dumps({"systemMessage": f"You should know: {message}"}))
             return 0
         print(f"you-should-know: {message}", file=sys.stderr)

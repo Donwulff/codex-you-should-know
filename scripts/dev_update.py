@@ -78,6 +78,7 @@ def restore_edits(root: Path, stash: str) -> None:
 
 
 def update_source(root: Path) -> None:
+    """Merge upstream, refusing dirty work that Git cannot save in a new stash."""
     check_git_state(root)
     branch = git(root, "symbolic-ref", "--quiet", "--short", "HEAD", allow_failure=True)
     if not branch:
@@ -103,8 +104,15 @@ def update_source(root: Path) -> None:
         return
     stash = ""
     if git(root, "status", "--porcelain", "--untracked-files=all"):
+        previous_stash = git(root, "rev-parse", "--verify", "refs/stash", allow_failure=True)
         git(root, "stash", "push", "--include-untracked", "--message", "YSK development update")
-        stash = git(root, "rev-parse", "refs/stash")
+        stash = git(root, "rev-parse", "--verify", "refs/stash", allow_failure=True)
+        if not stash or stash == previous_stash:
+            raise UpdateError(
+                "Git did not save the uncommitted work in a new stash; "
+                "commit or save changes inside nested repositories before updating. "
+                "Upstream was not merged and existing stashes were left intact."
+            )
         print(f"Saved your uncommitted work temporarily: {stash}", flush=True)
     try:
         result = run(["git", "merge", "--no-edit", target], root, allow_failure=True)
@@ -267,7 +275,7 @@ def inventory(root: Path) -> tuple[list[dict], dict | None]:
 
 
 def codex_home() -> Path:
-    return Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser().resolve()
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 
 
 def installed_files(plugin: dict) -> Path:
@@ -282,7 +290,10 @@ def installed_files(plugin: dict) -> Path:
     ):
         raise UpdateError("Cannot locate the installed plugin version for recovery.")
     cache = codex_home() / "plugins/cache" / NAME / NAME / version
-    manifest = json.loads((cache / ".codex-plugin/plugin.json").read_text())
+    try:
+        manifest = json.loads((cache / ".codex-plugin/plugin.json").read_text())
+    except (OSError, ValueError) as error:
+        raise UpdateError(f"Cannot back up the installed YSK package: {cache}") from error
     if manifest.get("name") != NAME or manifest.get("version") != version:
         raise UpdateError(f"Installed plugin manifest does not match inventory: {cache}")
     return cache

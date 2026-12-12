@@ -15,9 +15,10 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
+from .assessment import MAX_PROMPT_BYTES
+
 MAX_OUTPUT_BYTES = 1_048_576
 MAX_RESULT_BYTES = 65_536
-MAX_PROMPT_BYTES = 262_144
 
 _ENVIRONMENT = frozenset(
     {
@@ -218,11 +219,13 @@ def _event(
 ) -> tuple[bool, BackendError | None]:
     try:
         event = json.loads(line)
-    except (UnicodeError, ValueError) as exc:
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise BackendError("Codex returned an invalid event stream") from exc
     if not isinstance(event, dict):
         raise BackendError("Codex returned an invalid event stream")
     kind = event.get("type")
+    if not isinstance(kind, str):
+        raise BackendError("Codex returned an invalid event stream")
     stages = {
         "thread.started": "thread_started",
         "turn.started": "turn_started",
@@ -246,7 +249,7 @@ def _event(
         if not isinstance(item, dict):
             raise BackendError("Codex returned an invalid item")
         # Events report some actions after execution; this is rejection, not prevention.
-        if item.get("type") not in {"agent_message", "reasoning", "error"}:
+        if item.get("type") not in ("agent_message", "reasoning", "error"):
             raise BackendError("Codex attempted tool use; review discarded")
     elif kind not in {"thread.started", "turn.started", "turn.completed"}:
         raise BackendError("Codex returned an unsupported event")
@@ -332,13 +335,18 @@ def _run(command: list[str], prompt: bytes, workspace: Path, timeout: float) -> 
                             raise BackendError("Codex review exceeded its output limit")
                         if key.data:
                             pending.extend(chunk)
-                            while b"\n" in pending:
-                                line, _, rest = pending.partition(b"\n")
-                                pending = bytearray(rest)
+                            if b"\n" not in chunk:
+                                continue
+                            # Scan offsets instead of copying the remaining buffer for every line.
+                            start = 0
+                            while (end := pending.find(b"\n", start)) >= 0:
+                                line = bytes(pending[start:end])
+                                start = end + 1
                                 if line.strip():
-                                    finished, diagnostic = _event(bytes(line), usage, diagnostics)
+                                    finished, diagnostic = _event(line, usage, diagnostics)
                                     completed = finished or completed
                                     last_error = diagnostic or last_error
+                            del pending[:start]
                         else:
                             stderr_pending.extend(chunk)
                             if b"\n" not in chunk:
@@ -453,7 +461,7 @@ def review(
                     "Codex review exceeded its result limit", usage=usage, diagnostics=diagnostics
                 )
             result = json.loads(raw)
-        except (OSError, UnicodeError, ValueError) as exc:
+        except (OSError, UnicodeError, ValueError, RecursionError) as exc:
             raise BackendError(
                 "Codex returned no valid JSON review", usage=usage, diagnostics=diagnostics
             ) from exc

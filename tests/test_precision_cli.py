@@ -1,5 +1,6 @@
 import io
 import json
+import sqlite3
 import time
 from dataclasses import replace
 
@@ -197,6 +198,8 @@ def test_configured_review_focus_reaches_reviewer(state, transcript, monkeypatch
     "question",
     [
         "Which option: 1, 2 or 3?",
+        "要保留、替换还是忽略？",
+        "أي خيار تريد؟",
         "Choose:\n1. Keep\n2. Replace\n3. Dismiss",
         "Choose:\nA) Keep\nB) Dismiss",
         "Choose:\n**1.** Keep\n**2.** Replace\n**3.** Dismiss",
@@ -269,6 +272,71 @@ def test_config_error_shown_once_per_session_revision(state, monkeypatch, capsys
     assert hook(monkeypatch, capsys, event, "notify") == {}
     path.write_text("every_n_tools = -1\n")
     assert "systemMessage" in hook(monkeypatch, capsys, event)
+
+
+@pytest.mark.parametrize("command", ["hook", "notify"])
+def test_config_error_survives_unavailable_state(tmp_path, monkeypatch, capsys, command):
+    directory = tmp_path / "state"
+    directory.mkdir()
+    path = directory / "config.toml"
+    path.write_text("every_n_tools = 0\n")
+    (directory / "state.sqlite3").mkdir()
+    event = {"session_id": "s", "hook_event_name": "PostToolUse"}
+
+    message = hook(monkeypatch, capsys, event, command)["systemMessage"]
+
+    assert str(path) in message
+    assert "every_n_tools must be an integer" in message
+
+
+@pytest.mark.parametrize("method", ["hook_seen", "notice_once"])
+def test_config_error_survives_failed_notice_tracking(state, monkeypatch, capsys, method):
+    path = state.directory / "config.toml"
+    path.write_text("every_n_tools = 0\n")
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(State, method, fail)
+    event = {"session_id": "s", "hook_event_name": "PostToolUse"}
+
+    message = hook(monkeypatch, capsys, event)["systemMessage"]
+
+    assert str(path) in message
+    assert "every_n_tools must be an integer" in message
+
+
+def test_config_error_survives_removed_configuration(state, monkeypatch, capsys):
+    path = state.directory / "config.toml"
+    path.write_text("every_n_tools = 0\n")
+    original_load = cli.load_config
+
+    def remove_after_read(directory):
+        try:
+            return original_load(directory)
+        finally:
+            path.unlink()
+
+    monkeypatch.setattr(cli, "load_config", remove_after_read)
+    event = {"session_id": "s", "hook_event_name": "PostToolUse"}
+
+    message = hook(monkeypatch, capsys, event)["systemMessage"]
+
+    assert str(path) in message
+    assert "every_n_tools must be an integer" in message
+
+
+def test_config_error_survives_invalid_recorded_directory(state, tmp_path, monkeypatch, capsys):
+    path = state.directory / "config.toml"
+    path.write_text("every_n_tools = 0\n")
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    event = {"session_id": "s", "hook_event_name": "PostToolUse", "cwd": str(loop)}
+
+    message = hook(monkeypatch, capsys, event)["systemMessage"]
+
+    assert str(path) in message
+    assert "every_n_tools must be an integer" in message
 
 
 def test_empty_notify_skips_process_tree(monkeypatch, capsys):
@@ -601,6 +669,27 @@ def test_mute_and_unmute_control_real_hook_path(
     assert calls == [True]
 
 
+def test_stop_without_reply_hint_does_not_scan_transcript(state, transcript, monkeypatch, capsys):
+    (state.directory / "config.toml").write_text("final_check = false\n")
+    scans = []
+
+    def record_scan(path):
+        scans.append(path)
+        return "Which option?"
+
+    monkeypatch.setattr(cli, "last_assistant_message", record_scan)
+    event = {
+        "session_id": "s",
+        "hook_event_name": "Stop",
+        "transcript_path": str(transcript),
+        "turn_id": "done",
+    }
+    assert hook(monkeypatch, capsys, event) == {}
+    state.queue_error("s", "review status only")
+    assert hook(monkeypatch, capsys, event) == {"systemMessage": "review status only"}
+    assert scans == []
+
+
 def test_ambiguous_hints_only_offer_prefixed_actions(
     state, transcript, finding, monkeypatch, capsys
 ):
@@ -633,6 +722,62 @@ def test_missing_transcript_never_intercepts_bare_answers(state, finding, monkey
     }
     assert hook(monkeypatch, capsys, event) == {}
     assert state.note(identifier)["status"] == "new"
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        "",
+        "{}\n",
+        '{"type": "response_item", "payload": null}\n',
+        '{"type": "response_item", "payload": {"type": "message", "role": "user"}}\n',
+    ],
+)
+@pytest.mark.parametrize("prompt", ["3", "ysk 3"])
+def test_invalid_transcript_requires_explicit_note_reply(
+    state, transcript, finding, monkeypatch, capsys, data, prompt
+):
+    identifier = state.save("s", finding, 100, notify=True)
+    state.deliver("s", ready=True, turn_id="done")
+    transcript.write_text(data, encoding="utf-8")
+    event = {
+        "session_id": "s",
+        "hook_event_name": "UserPromptSubmit",
+        "turn_id": "next",
+        "transcript_path": str(transcript),
+        "prompt": prompt,
+    }
+    result = hook(monkeypatch, capsys, event)
+    errors = state.diagnostics()["recent_transcript_errors"]
+    if prompt == "3":
+        assert result == {}
+        assert state.note(identifier)["status"] == "new"
+        assert len(errors) == 1
+        assert errors[0]["phase"] == "reply"
+        assert errors[0]["diagnostics"]["transcript_errors"][0]["path"] == str(transcript)
+    else:
+        assert result["continue"] is False
+        assert state.note(identifier)["status"] == "dismissed"
+        assert errors == []
+    assert state.session("s").consecutive_transcript_failures == 0
+
+
+def test_prompt_without_note_action_skips_reply_transcript_read(
+    state, transcript, finding, monkeypatch, capsys
+):
+    identifier = state.save("s", finding, 100, notify=True)
+    state.deliver("s", ready=True, turn_id="done")
+    transcript.write_text('{"type": "response_item", "payload": null}\n', encoding="utf-8")
+    event = {
+        "session_id": "s",
+        "hook_event_name": "UserPromptSubmit",
+        "turn_id": "next",
+        "transcript_path": str(transcript),
+        "prompt": "please continue",
+    }
+    assert hook(monkeypatch, capsys, event) == {}
+    assert state.note(identifier)["status"] == "new"
+    assert state.diagnostics()["recent_transcript_errors"] == []
 
 
 @pytest.mark.parametrize("reported", [False, True])

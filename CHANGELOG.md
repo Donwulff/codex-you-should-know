@@ -16,6 +16,75 @@
 - Added concise reminders after review and confirmation context, and clarified the observer's focus on practical consequences and explanations in plain language. Prompt changes have not been evaluated for model quality.
 - Explained model selection in terms of the active chat, the plugin's own model override, and the separate reviewer CLI's fallback with user configuration ignored.
 
+## [0.3.7] - 2026-12-12
+
+### Fixed
+
+- Pass bare answers such as `3` to the assistant when its latest message ends with a full-width (`？`) or Arabic (`؟`) question mark, instead of treating them as note actions.
+- Use the saved note without rereading the transcript for explicit mark-known, dismiss, and chat replies, avoiding unrelated transcript errors. On Linux x86-64, the prompt hook for `ysk 3` in a conversation with 2,000 tool results took 61.18 ms instead of 86.52 ms. Bare replies and the details menu still check the conversation.
+- Retry an initial review once with instructions to use shorter verbatim quotes when its evidence is absent from the conversation excerpt and time and call limits allow.
+- Treat an empty `CODEX_HOME` like an unset one when locating note data, so the default stays under `~/.codex/you-should-know` instead of following the current project. Explicit data-directory overrides still take precedence; existing data is not moved.
+- Treat an empty `CODEX_HOME` as unset in `python3 scripts/dev_update.py`, so the updater finds the installed plugin under `~/.codex` instead of the current directory.
+- Stop `python3 scripts/dev_update.py` before updating when dirty nested repositories prevent Git from creating a new stash, preserving existing stashes and nested edits instead of restoring and dropping an unrelated saved stash.
+- Honor a session’s last recorded project mute when hook input omits its working directory, preventing queued alerts and note replies from bypassing the mute. An explicitly supplied new directory still takes precedence.
+- Keep `status --limit` working for large histories by fetching linked candidates and notes in batches that fit SQLite's parameter limit. Check ordering and the requested row limit are unchanged.
+
+### Performance
+
+- Stop hooks only scan the transcript for reply hints when there is an active note to answer. On Linux x86-64, a Stop hook on an already-reviewed conversation with 6,000 tool outputs and no active note took 44.31 ms instead of 76.18 ms. Review eligibility and active-note hints are unchanged.
+- Batch cleanup for expired sessions during status and Stop hooks instead of issuing separate SQLite deletes for every session. Retention cutoffs and which records are kept are unchanged.
+- Index check timestamps so Stop and status retention do not scan all retained checks. A repeat local Stop hook with 10,500 retained checks took 2.07 ms instead of 2.63 ms inside the Python process on Linux x86-64. Retention cutoffs and results are unchanged.
+- Index each transcript block once when a review rejects multiple evidence quotes. With three unmatched quotes from a 12-result build transcript, a local Stop check took 6.85 ms instead of 12.86 ms with a stubbed reviewer (Linux x86-64). Evidence decisions and saved diagnostics are unchanged.
+- Resolve each stored path once while assembling diagnostics for `status --cwd`, instead of repeating filesystem lookups across its queries. On a history of 1,500 sessions and 10,500 checks, the report took 104.4 ms instead of 414.9 ms. Each new report still sees changes to symlinks and missing paths.
+- Defer diagnostic formatting and avoid copying nonblank lines when reading Codex transcripts. On Linux x86-64, a local repeat review check of an unchanged 6,000-tool-output transcript took 38.00 ms instead of 43.18 ms, without a model call.
+- Speed up Codex transcript snapshots by keeping the running byte position and hashing complete records in place, with a direct UTF-8 path for ordinary JSON object lines. A local repeat Stop check of a 6,000-tool-result transcript took 22.62 ms instead of 27.26 ms on Linux x86-64, with identical excerpts and checkpoint hashes.
+- Load the reviewer backend, shortcut setup and `ctypes` only when a review, `shortcuts` or a macOS host check needs them. On Linux x86-64 (Intel Xeon @ 2.30GHz), the per-tool `notify` hook took 54.19 ms instead of 62.61 ms and the prompt hook 55.75 ms instead of 64.26 ms (medians of 600 interleaved runs each).
+
+Start a new Codex session after updating. Review and trust any hooks marked modified in `/hooks`.
+
+## [0.3.6] - 2026-11-18
+
+### Fixed
+
+- Report excessively nested TOML configuration through normal CLI diagnostics instead of a traceback. Hooks remain non-blocking, and shortcut setup or removal leaves configuration bytes unchanged when nesting exceeds Python limits.
+- Report transcript JSON integers exceeding Python's digit-conversion limit through normal transcript-error diagnostics and background recovery instead of aborting the check with a bare conversion error.
+- Handle JSON exceeding Python's nesting limit in complete transcript records through normal transcript-error diagnostics and recovery. Excessively nested hook input returns the normal advisory error response instead of a traceback.
+- Require explicit `ysk` reply shortcuts when the transcript is empty or structurally invalid, so ordinary answers are not mistaken for note actions. Valid metadata-only histories remain supported.
+- Report dangling or looping configuration-file symlinks as configuration errors instead of silently restoring enabled review defaults. Repeated hook warnings are suppressed per session and configuration revision when notice tracking is available. Missing configuration files and readable symlinks remain supported.
+- Report data-directory symlink loops consistently, including on Python 3.13 and newer and for `CODEX_HOME` or home-directory defaults. The notification hook no longer silently ignores these invalid paths.
+- Preserve the normal hook configuration-error response when notice tracking cannot access local state or the configuration file disappears. Duplicate warnings are suppressed when tracking remains available.
+- Handle reviewer JSON exceeding Python's nesting limit through normal review-error diagnostics, retaining reported usage and allowing subsequent checks to recover. This covers both streamed events and the final result file.
+- Handle invalid data-directory paths through the normal CLI error response instead of a traceback. Shortcut setup and removal no longer resolve the unused notes directory.
+- Reject lone Unicode surrogates in reviewer text through normal assessment-error diagnostics before storing findings or decisions. Rejected initial results no longer mark the conversation successfully reviewed, and invalid confirmations withdraw the candidate without publishing a note.
+- Report lone Unicode surrogates in visible transcript text and tool labels through normal transcript-error diagnostics and recovery before hashing or requesting a review. Valid Unicode and literal escape text are preserved.
+- Handle malformed reviewer event and item types as normal review failures, preserving reported usage and sanitized diagnostics instead of raising an uncaught type error.
+- Revalidate checkpoint bytes even when filesystem timestamps are unchanged, so same-size transcript rewrites cannot publish a finding based on stale conversation data.
+
+### Performance
+
+- Read the transcript for a pending assistant question only when a submitted prompt is a note reply, instead of reading the whole rollout on every prompt. Ordinary prompts no longer record a reply-phase transcript error when the transcript is unreadable.
+- Reuse per-table schema information during each local-state initialization instead of querying it again for every historical migration field.
+- Resolve repeated working-directory paths once per status history list instead of once per check. Later reads still refresh symlink targets and unavailable paths.
+- Reuse parsed conversation blocks within each evidence-validation decision instead of parsing them again for each quote and source requirement.
+- Parse reviewer stdout lines without repeatedly copying the unconsumed buffer, and avoid rescanning incomplete lines when a read contains no newline.
+
+Start a new Codex session after updating.
+
+## [0.3.5] - 2026-11-02
+
+### Fixed
+
+- Ignore exited Codex processes awaiting cleanup (zombies) when checking whether development updates can install. Live standalone CLI sessions still block installation.
+- Preserve invalid-directory handling on Python 3.13 and newer: recorded paths containing symlink loops remain unscoped, and explicit directory filters reject them. Missing directories remain valid filters.
+
+### Changed
+
+- Include the note's summary beside every turn-end reply menu, even when its notification appeared earlier in the turn. Full explanations remain available on request, and repeated hooks for the same turn do not duplicate the menu.
+
+Adapted from Donwulff's [zombie-process fix](https://github.com/Donwulff/codex-you-should-know/commit/31601a1cb1bbd7493ca19a8981069bc2b711c580) and [turn-end summaries](https://github.com/Donwulff/codex-you-should-know/commit/d6bb258fcddf708c5a424640e40c9f98b1ca00db).
+
+Start a new Codex session after updating. Hook definitions are unchanged; existing notes, configuration, and confirmation behavior are preserved.
+
 ## [0.3.4] - 2026-10-29
 
 ### Fixed
@@ -211,7 +280,11 @@ Initial public version.
 - Added persistent notes, known and dismissed topic tracking, configurable review cadence, and manual checks through a bundled skill and CLI.
 - Named the review hooks in Codex's trust interface.
 
-[Unreleased]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.6...v0.3.7
+[0.3.6]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.5...v0.3.6
+[0.3.5]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.4...v0.3.5
+[0.3.4]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/iliaal/codex-you-should-know/compare/v0.3.0...v0.3.1
